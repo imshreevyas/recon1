@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  --bg: #050a07;
+  --surface: #09110c;
+  --surface-raised: #0d1710;
+  --surface-soft: #101d14;
+  --line: #24422d;
+  --line-dim: #17291c;
+  --green: #70dc8b;
+  --green-bright: #a0efb0;
+  --green-dim: #3c8150;
+  --text: #d8e8da;
+  --text-soft: #a8bda9;
+  --muted: #718775;
+  --warning: #d8bd70;
+  --error: #e6867d;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --sans: "Segoe UI", system-ui, sans-serif;
+  --space-1: .25rem;
+  --space-2: .5rem;
+  --space-3: .75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --radius-sm: 3px;
+  --shadow-panel: 0 5px 20px #0006;
+}

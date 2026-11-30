@@ -1,0 +1,50 @@
+.notes-pane { display: flex; min-width: 0; min-height: 0; flex-direction: column; padding: .65rem; }
+.pane-heading { flex: 0 0 auto; padding: .1rem .2rem .55rem; border-bottom: 1px solid var(--line); }
+.pane-heading .eyebrow { margin-bottom: .15rem; }
+.pane-heading h1 { font-size: .8rem; }
+.storage-label { color: var(--green-dim); }
+.notes-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .4rem; min-height: 34px; border-bottom: 1px solid var(--line-dim); }
+.note-tabs { display: flex; min-width: 0; align-self: stretch; gap: .1rem; overflow-x: auto; scrollbar-width: thin; }
+.note-tab-item { display: inline-flex; align-items: center; gap: .08rem; flex: 0 0 auto; border-bottom: 1px solid transparent; }
+.note-tab-item:has(.note-tab[aria-selected="true"]) { border-bottom-color: var(--green); background: #0e1a11; }
+.note-tab { height: 100%; padding: 0 .45rem; border: 0; background: transparent; color: var(--muted); font-size: .59rem; }
+.note-tab[aria-selected="true"] { color: var(--green-bright); }
+.note-tab-close { padding: .1rem .28rem; border: 0; background: transparent; color: var(--muted); font-size: .68rem; }
+.note-tab-close:hover { color: var(--error); }
+.notes-toolbar .text-button { flex: 0 0 auto; color: var(--green); }
+.editor-meta { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 27px; padding: 0 .25rem; color: var(--muted); font-size: .57rem; }
+#activeNoteName { color: var(--text-soft); }
+#noteSaveState { text-align: right; }
+.editor-shell { display: grid; min-height: 0; flex: 1 1 auto; grid-template-columns: 38px minmax(0, 1fr); overflow: hidden; border: 1px solid var(--line-dim); background: #050906; }
+.line-numbers, #notesEditor { height: 100%; margin: 0; padding: .7rem .5rem; border: 0; border-radius: 0; background: transparent; color: var(--green); font: .68rem/1.65 var(--mono); tab-size: 2; white-space: pre; }
+.line-numbers { overflow: hidden; color: #46634a; text-align: right; user-select: none; }
+#notesEditor { width: 100%; min-width: 0; min-height: 220px; resize: none; overflow: auto; outline: 0; color: var(--text-soft); caret-color: var(--green-bright); }
+#notesEditor:focus-visible { outline: 1px solid var(--green-bright); outline-offset: -2px; }
+#notesEditor::placeholder { color: #425544; }
+.editor-footer { display: flex; align-items: center; gap: .25rem; min-height: 30px; padding-top: .35rem; }
+.editor-footnote { margin-left: auto; color: var(--muted); font-size: .52rem; text-align: right; }
+.notes-width-control { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .55rem; letter-spacing: .04em; white-space: nowrap; }
+.notes-width-control input { width: 74px; height: 16px; margin: 0; accent-color: var(--green); }
+.notes-width-control { font-size: .64rem; }
+.note-tab { font-size: .68rem; }
+.editor-meta { font-size: .68rem; }
+.editor-footnote { font-size: .62rem; }
+.notes-pane.is-collapsed { min-width: 0; padding: .4rem; }
+.notes-pane.is-collapsed > :not(.pane-heading) { display: none; }
+.notes-pane.is-collapsed .pane-heading > div:first-child,
+.notes-pane.is-collapsed .notes-width-control,
+.notes-pane.is-collapsed .fullscreen-toggle { display: none; }
+.notes-pane.is-collapsed .pane-heading { justify-content: center; padding: .1rem 0; border: 0; }
+.notes-pane.is-collapsed .pane-tools { justify-content: center; }
+.notes-toolbar { min-width: 0; justify-content: flex-start; }
+.note-tabs { flex: 1 1 auto; max-width: calc(100% - 98px); min-height: 34px; }
+.note-tab-item { max-width: 100%; }
+.note-tab { max-width: 158px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-tab-close { display: inline-grid; width: 28px; height: 30px; flex: 0 0 28px; place-items: center; }
+.note-tab-close svg { width: 13px; height: 13px; }
+.editor-meta { flex-wrap: wrap; justify-content: flex-start; }
+#activeNoteName { min-width: 0; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#noteSaveState { flex: 1 1 auto; text-align: right; }
+#retryNotesButton, #retrySaveButton { flex: 0 0 auto; }
+.editor-footer .icon-button { flex: 0 0 32px; }
+.editor-footnote { min-width: 0; }

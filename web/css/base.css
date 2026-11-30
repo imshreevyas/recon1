@@ -1,0 +1,18 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { min-width: 320px; min-height: 100%; background: var(--bg); scroll-behavior: smooth; }
+body { min-width: 320px; min-height: 100vh; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--mono); }
+button, input, select, textarea { color: inherit; font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .48; }
+input, select, textarea { accent-color: var(--green); }
+select, input, textarea { border-radius: var(--radius-sm); }
+a { color: var(--green-bright); }
+h1, h2, h3, p { margin-top: 0; }
+h1 { margin-bottom: 0; color: var(--text); font-size: 1rem; font-weight: 600; }
+h2 { margin: 0; color: var(--text); font-size: .78rem; font-weight: 600; }
+h3 { font-size: .76rem; }
+code, pre { font-family: var(--mono); }
+::selection { color: var(--bg); background: var(--green); }
+:focus-visible { outline: 1px solid var(--green-bright); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }

@@ -1,0 +1,600 @@
+"""Loopback-only HTTP API and static UI server."""
+import json
+import os
+import re
+import threading
+import time
+import traceback
+import uuid
+import webbrowser
+from datetime import datetime, timezone
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .config import DATA_DIR, HOST, PORT, WEB_DIR
+from .program_import import import_program
+from .email_posture import normalize_dkim_selectors
+from .scanner import prepare_scan, run_scan
+from .scope import normalize_scope
+from .sessions import select_scan_scopes
+from .storage import (add_finding, create_target, delete_finding, delete_scan, delete_target,
+                      create_note, delete_note, import_legacy_notes, list_notes, load_scan_session, load_state, record_activity,
+                      rename_note, save_note, save_scan, save_state, timestamp, write_target, target_folder)
+from .tooling import install_recommended, status as tools_status
+
+JOBS: dict[str, dict] = {}
+PREPARATIONS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
+SERVER_STARTED_AT = timestamp()
+
+
+def _event(job_id: str, module: str, status: str, detail: str = "") -> None:
+    event = {"at": timestamp(), "module": str(module)[:80], "status": str(status)[:40], "detail": str(detail)[:500]}
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job:
+            job.setdefault("events", []).append(event)
+            job["events"] = job["events"][-400:]
+
+
+def _expiry(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > 40:
+        raise ValueError("Expiry value is too long.")
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("Expiry must be a valid ISO date or datetime.") from exc
+    return text
+
+
+def _scope_expired(scope: dict) -> bool:
+    expiry = scope.get("expires_at", "")
+    if not expiry:
+        return False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry):
+        expires_at = datetime.fromisoformat(expiry).replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+    else:
+        expires_at = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at < datetime.now(timezone.utc)
+
+
+def _install_worker(job_id: str) -> None:
+    def update(line: str) -> None:
+        status = "error" if re.search(r"\b(fail(?:ed|ure)?|error|unavailable|could not)\b", line, re.I) else "running"
+        _event(job_id, "setup", status, line)
+    try:
+        with JOBS_LOCK:
+            JOBS[job_id]["state"] = "running"
+        install_recommended(update)
+        ready = all(item["available"] for item in tools_status()["items"])
+        with JOBS_LOCK:
+            JOBS[job_id]["state"] = "completed" if ready else "partial"
+    except Exception as exc:
+        traceback.print_exc()
+        update(f"Installer stopped: {type(exc).__name__}: {exc}")
+        with JOBS_LOCK:
+            JOBS[job_id]["state"] = "failed"
+
+
+def _scan_worker(job_id: str, target: dict, selected: list[dict], authorization_plan: dict) -> None:
+    session_saved = False
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return
+        if job.get("cancel_requested"):
+            job["state"] = "cancelled"
+            return
+        job["state"] = "running"
+        scan_type = job.get("scan_type", "scope")
+        dkim_selectors = job.get("dkim_selectors", [])
+        started_at = job.get("started_at", timestamp())
+        session_id = job.get("session_id", job_id)
+        selected_snapshots = [dict(scope) for scope in selected]
+    _event(job_id, "authorization", "confirmed", "Exact active hosts: " + ", ".join(authorization_plan.get("authorized_hosts", [])))
+    _event(job_id, "scan", "started", "Selected scopes: " + ", ".join(s["value"] for s in selected))
+    try:
+        result = run_scan(target, selected, lambda module, status, detail="": _event(job_id, module, status, detail),
+                          dkim_selectors=dkim_selectors, authorization_plan=authorization_plan)
+        result.update(scan_type=scan_type, session_id=session_id, started_at=started_at,
+                      selected_scope_snapshots=selected_snapshots, completed_at=timestamp())
+        with STATE_LOCK:
+            fresh = load_state()
+            saved_target = next((item for item in fresh["targets"] if item["id"] == target["id"]), None)
+            active = {scope["id"]: scope for scope in (saved_target or {}).get("scopes", [])}
+            still_authorized = bool(saved_target) and all(
+                scope["id"] in active and active[scope["id"]].get("authorization_status") == "confirmed"
+                and active[scope["id"]].get("value") == scope.get("value")
+                and active[scope["id"]].get("type") == scope.get("type")
+                and active[scope["id"]].get("coverage_reviewed") == scope.get("coverage_reviewed")
+                and active[scope["id"]].get("coverage") == scope.get("coverage")
+                and not _scope_expired(active[scope["id"]]) for scope in selected)
+            if not still_authorized:
+                if saved_target:
+                    stale_at = timestamp()
+                    with JOBS_LOCK:
+                        start_events = [dict(event) for event in JOBS.get(job_id, {}).get("events", [])
+                                        if event.get("module") == "scan" and event.get("status") == "started"]
+                    stale_result = {"session_id": session_id, "scan_type": scan_type, "started_at": started_at,
+                                    "completed_at": stale_at, "scanned_at": stale_at, "status": "stale",
+                                    "scopes": selected_snapshots, "selected_scope_snapshots": selected_snapshots,
+                                    "modules": {}, "events": start_events + [{"at": stale_at, "module": "scan",
+                                    "status": "stale", "detail": "Authorization changed during the run; scan evidence was discarded."}]}
+                    save_scan(saved_target, stale_result, update_current=False)
+                    record_activity(fresh, "Discarded stale scan evidence for " + ", ".join(s["value"] for s in selected))
+                    write_target(saved_target, fresh)
+                    save_state(fresh)
+                with JOBS_LOCK:
+                    JOBS[job_id].update(state="stale", error="Target or selected authorization scope changed while scan was running; results were not saved.")
+                return
+            with JOBS_LOCK:
+                persisted_events = [dict(event) for event in JOBS.get(job_id, {}).get("events", [])]
+            result["events"] = persisted_events
+            result["completed_at"] = timestamp()
+            scan_ref = save_scan(saved_target, result)
+            session_saved = True
+            record_activity(fresh, "Saved " + result["status"] + " scan for " + ", ".join(s["value"] for s in selected))
+            write_target(saved_target, fresh)
+            save_state(fresh)
+        _event(job_id, "storage", "completed", "Scan record " + scan_ref["id"] + " saved locally.")
+        with JOBS_LOCK:
+            JOBS[job_id].update(state="completed", result={"target_id": target["id"], "scan": scan_ref, "status": result["status"]})
+    except Exception as exc:
+        traceback.print_exc()
+        _event(job_id, "scan", "error", f"{type(exc).__name__}: {exc}")
+        if not session_saved:
+            try:
+                completed_at = timestamp()
+                with JOBS_LOCK:
+                    failed_events = [dict(event) for event in JOBS.get(job_id, {}).get("events", [])]
+                failed = {"session_id": session_id, "scan_type": scan_type, "started_at": started_at,
+                          "completed_at": completed_at, "scanned_at": completed_at, "status": "failed",
+                          "scopes": selected_snapshots, "selected_scope_snapshots": selected_snapshots,
+                          "modules": {}, "events": failed_events, "error": f"{type(exc).__name__}: {exc}"}
+                with STATE_LOCK:
+                    fresh = load_state()
+                    saved_target = next((item for item in fresh["targets"] if item["id"] == target["id"]), None)
+                    active = {scope["id"]: scope for scope in (saved_target or {}).get("scopes", [])}
+                    still_authorized = bool(saved_target) and all(
+                        scope["id"] in active and active[scope["id"]].get("authorization_status") == "confirmed"
+                        and active[scope["id"]].get("value") == scope.get("value")
+                        and active[scope["id"]].get("type") == scope.get("type")
+                        and not _scope_expired(active[scope["id"]]) for scope in selected_snapshots)
+                    if still_authorized:
+                        save_scan(saved_target, failed, update_current=False)
+                        record_activity(fresh, "Saved failed scan session for " + ", ".join(s["value"] for s in selected_snapshots))
+                        write_target(saved_target, fresh)
+                        save_state(fresh)
+            except Exception:
+                traceback.print_exc()
+        with JOBS_LOCK:
+            JOBS[job_id].update(state="failed", error=f"{type(exc).__name__}: {exc}")
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(WEB_DIR), **kwargs)
+
+    def log_message(self, fmt, *args):
+        print("[ReconDeck] " + fmt % args)
+
+    def _host_is_local(self) -> bool:
+        """Reject DNS-rebinding hostnames before serving API or static content."""
+        authority = self.headers.get("Host", "")
+        if not authority or authority != authority.strip():
+            return False
+        try:
+            parsed = urlparse("//" + authority)
+            if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+                return False
+            hostname = (parsed.hostname or "").lower()
+            return hostname in {HOST.lower(), "localhost"} and parsed.port == self.server.server_port
+        except ValueError:
+            return False
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not self._host_is_local():
+            self.send_error(403, "Invalid Host header for the local ReconDeck service.")
+            return False
+        return True
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
+        super().end_headers()
+
+    def _json(self, value: dict, status: int = 200) -> None:
+        payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _body(self) -> dict:
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if size < 0 or size > 2_000_000:
+            raise ValueError("Request body is too large.")
+        value = json.loads(self.rfile.read(size) or b"{}")
+        if not isinstance(value, dict):
+            raise ValueError("Expected a JSON object.")
+        return value
+
+    def _check_origin(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+            raise ValueError("Cross-origin request blocked by the local app.")
+
+    def do_GET(self):
+        path = urlparse(self.path)
+        if path.path == "/api/state":
+            with STATE_LOCK:
+                self._json(load_state())
+            return
+        if path.path == "/api/setup":
+            report = tools_status()
+            with JOBS_LOCK:
+                report["jobs"] = list(JOBS.values())[-5:]
+            self._json(report)
+            return
+        if path.path == "/api/diagnostics":
+            self._json({"project_dir": str(Path(__file__).resolve().parent.parent),
+                        "data_dir": str(DATA_DIR.resolve()), "web_dir": str(WEB_DIR.resolve()),
+                        "host": HOST, "port": PORT, "pid": os.getpid(),
+                        "server_started_at": SERVER_STARTED_AT})
+            return
+        if path.path in {"/api/setup/job", "/api/scan/job"}:
+            job_id = parse_qs(path.query).get("id", [""])[0]
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                result = json.loads(json.dumps(job)) if job else None
+            self._json(result or {"state": "missing", "events": []}, 200 if result else 404)
+            return
+        if path.path == "/api/init":
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            self._json({"path": str(DATA_DIR)})
+            return
+        notes_match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/notes", path.path)
+        if notes_match:
+            with STATE_LOCK:
+                state = load_state()
+                if not any(t["id"] == notes_match.group(1) for t in state["targets"]):
+                    self._json({"error": "Target not found.", "code": "TARGET_NOT_FOUND"}, 404)
+                    return
+                try:
+                    result = list_notes(notes_match.group(1))
+                except FileNotFoundError as exc:
+                    self._json({"error": str(exc), "code": "NOTES_FILE_MISSING"}, 404)
+                    return
+                except (OSError, UnicodeError, ValueError) as exc:
+                    self._json({"error": f"Notes are unavailable: {exc}", "code": "NOTES_UNAVAILABLE"}, 500)
+                    return
+                self._json(result)
+            return
+        session_match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/sessions/([a-f0-9]{12})", path.path)
+        if session_match:
+            target_id, session_id = session_match.groups()
+            with STATE_LOCK:
+                target = next((t for t in load_state()["targets"] if t["id"] == target_id), None)
+                history = next((row for row in (target or {}).get("recon_history", [])
+                                if isinstance(row, dict) and session_id in {
+                                    str(row.get("id", "")), str(row.get("session_id", "")), str(row.get("scan_id", ""))
+                                }), None)
+                if not target:
+                    self._json({"error": "Target not found.", "code": "TARGET_NOT_FOUND"}, 404)
+                    return
+                if not history:
+                    self._json({"error": "Saved scan session not found in this target's history.", "code": "SESSION_NOT_FOUND"}, 404)
+                    return
+                try:
+                    result = load_scan_session(target, session_id)
+                except FileNotFoundError as exc:
+                    self._json({"error": str(exc), "code": "SESSION_FILE_MISSING"}, 404)
+                    return
+                except (OSError, UnicodeError, ValueError) as exc:
+                    self._json({"error": f"Saved scan evidence could not be read: {exc}", "code": "SESSION_FILE_UNREADABLE"}, 500)
+                    return
+                self._json(result)
+            return
+        if path.path.startswith("/api/"):
+            self._json({"error": "Not found."}, 404)
+            return
+        if path.path == "/":
+            self.path = "/index.html"
+        super().do_GET()
+
+    def do_POST(self):
+        try:
+            self._check_origin()
+            values = self._body()
+            path = urlparse(self.path).path
+            if path == "/api/program-import":
+                if not values.get("url"):
+                    raise ValueError("Enter a public bug bounty program URL.")
+                imported = import_program(str(values["url"]))
+                self._json({"program": imported})
+                return
+            if path == "/api/setup/install":
+                if not values.get("confirm_install"):
+                    raise ValueError("Confirm that you want to install the listed tools.")
+                job_id = uuid.uuid4().hex[:12]
+                job = {"id": job_id, "state": "queued", "events": [], "created_at": timestamp()}
+                with JOBS_LOCK:
+                    if any(j.get("kind") == "setup" and j.get("state") in {"queued", "running"} for j in JOBS.values()):
+                        raise ValueError("Tool setup is already running.")
+                    job["kind"] = "setup"
+                    JOBS[job_id] = job
+                threading.Thread(target=_install_worker, args=(job_id,), daemon=True).start()
+                self._json(job, 202)
+                return
+            if path == "/api/scan/prepare":
+                if not values.get("authorized"):
+                    raise ValueError("Confirm authorization before preparing candidate checks.")
+                target_id = str(values.get("target_id", ""))
+                scan_type = str(values.get("scan_type", "scope"))
+                scope_ids = values.get("scope_ids") or []
+                with STATE_LOCK:
+                    state = load_state()
+                    target = next((item for item in state["targets"] if item["id"] == target_id), None)
+                    if not target:
+                        raise ValueError("Target not found.")
+                    selected = select_scan_scopes(target, scan_type, scope_ids, _scope_expired)
+                    for scope in selected:
+                        normalized = normalize_scope(scope["value"], scope["type"])
+                        if normalized["value"] != scope["value"]:
+                            raise ValueError("A saved scope is not normalized. Review it before scanning.")
+                plan = prepare_scan(selected)
+                if not plan.get("authorized_hosts"):
+                    plan["blocked_reason"] = "No discovered candidate or exact selected host is authorized. Add and confirm an exact host or wildcard scope before active checks."
+                prep_id = uuid.uuid4().hex[:12]
+                with JOBS_LOCK:
+                    now = time.time()
+                    for old_id in [key for key, item in PREPARATIONS.items() if item.get("expires_at", 0) < now]:
+                        PREPARATIONS.pop(old_id, None)
+                    PREPARATIONS[prep_id] = {"target_id": target_id, "scan_type": scan_type,
+                        "scopes": [dict(scope) for scope in selected], "plan": plan, "expires_at": now + 600}
+                self._json({"preparation_id": prep_id, "target_id": target_id, "scan_type": scan_type,
+                            "scopes": selected, **plan})
+                return
+            if path == "/api/scan":
+                if not values.get("authorized"):
+                    raise ValueError("Confirm authorization before scanning.")
+                target_id = str(values.get("target_id", ""))
+                scan_type = str(values.get("scan_type", "scope"))
+                scope_ids = values.get("scope_ids") or []
+                preparation_id = str(values.get("preparation_id", ""))
+                dkim_selectors = normalize_dkim_selectors(values.get("dkim_selectors", []))
+                with STATE_LOCK:
+                    state = load_state()
+                    target = next((item for item in state["targets"] if item["id"] == target_id), None)
+                    if not target:
+                        raise ValueError("Target not found.")
+                    selected = select_scan_scopes(target, scan_type, scope_ids, _scope_expired)
+                    for scope in selected:
+                        checked = normalize_scope(scope["value"], scope["type"])
+                        if checked["value"] != scope["value"]:
+                            raise ValueError("A saved scope is not normalized. Review it before scanning.")
+                    if not values.get("confirm_active_hosts"):
+                        raise ValueError("Review and confirm the exact authorized host list before active checks.")
+                    with JOBS_LOCK:
+                        preparation = PREPARATIONS.pop(preparation_id, None)
+                    if not preparation or preparation.get("expires_at", 0) < time.time():
+                        raise ValueError("The scan preparation expired. Prepare and review the authorized hosts again.")
+                    if preparation.get("target_id") != target_id or preparation.get("scan_type") != scan_type or preparation.get("scopes") != selected:
+                        raise ValueError("Target or scope selection changed. Prepare the scan again.")
+                    plan = preparation["plan"]
+                    if not plan.get("authorized_hosts"):
+                        raise ValueError(plan.get("blocked_reason") or "No authorized hosts are available for active checks.")
+                    if values.get("active_hosts") != plan.get("authorized_hosts"):
+                        raise ValueError("The authorized host list changed. Prepare the scan again.")
+                    busy = next((j for j in JOBS.values() if j.get("kind") == "scan" and j.get("target_id") == target_id and j.get("state") in {"queued", "running"}), None)
+                    if busy:
+                        raise ValueError("A scan is already running for this target.")
+                    job_id = uuid.uuid4().hex[:12]
+                    started_at = timestamp()
+                    job = {"id": job_id, "session_id": job_id, "kind": "scan", "scan_type": scan_type,
+                           "target_id": target_id, "selected_scope_snapshots": selected,
+                           "dkim_selectors": dkim_selectors, "authorization_plan": plan,
+                           "started_at": started_at, "state": "queued", "events": [], "created_at": started_at}
+                    record_activity(state, f"Started {scan_type} scan for " + ", ".join(s["value"] for s in selected))
+                    save_state(state)
+                    with JOBS_LOCK:
+                        JOBS[job_id] = job
+                threading.Thread(target=_scan_worker, args=(job_id, target, selected, plan), daemon=True).start()
+                self._json(job, 202)
+                return
+            with STATE_LOCK:
+                state = load_state()
+                if path == "/api/targets":
+                    if not values.get("authorized"):
+                        raise ValueError("Confirm that you have authorization for this target.")
+                    scope = normalize_scope(values.get("domain", ""), "root_domain")
+                    target = create_target(state, str(values.get("name", "")), scope["value"])
+                    if values.get("scope_type", "root_domain") != "root_domain":
+                        created = normalize_scope(values["scope_value"], values["scope_type"])
+                        first = target["scopes"][0]
+                        first.update(created)
+                        target["domain"] = created["value"]
+                    record_activity(state, "Created authorized scope for " + target["domain"])
+                    save_state(state)
+                    self._json({"target": target})
+                    return
+                note_match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/notes(?:/([a-f0-9]{12})/(save|rename|delete))?", path)
+                if note_match or re.fullmatch(r"/api/targets/([a-f0-9]{12})/notes/import", path):
+                    if path.endswith("/import"):
+                        target_id = re.fullmatch(r"/api/targets/([a-f0-9]{12})/notes/import", path).group(1)
+                        if not any(t["id"] == target_id for t in state["targets"]):
+                            raise ValueError("Target not found.")
+                        result = import_legacy_notes(target_id, values.get("notes"))
+                        self._json(result)
+                        return
+                    target_id, note_id, action = note_match.groups()
+                    if not any(t["id"] == target_id for t in state["targets"]):
+                        raise ValueError("Target not found.")
+                    if not note_id:
+                        result = create_note(target_id, values.get("name", "new-note.md"), values.get("content", ""))
+                    elif action == "save":
+                        result = save_note(target_id, note_id, values.get("content", ""))
+                    elif action == "rename":
+                        result = rename_note(target_id, note_id, values.get("name", ""))
+                    else:
+                        if not values.get("confirm"):
+                            raise ValueError("Confirm note deletion.")
+                        delete_note(target_id, note_id)
+                        self._json({"ok": True})
+                        return
+                    self._json({"note": result})
+                    return
+                match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/scopes", path)
+                if match:
+                    target = next((item for item in state["targets"] if item["id"] == match.group(1)), None)
+                    if not target:
+                        raise ValueError("Target not found.")
+                    normalized = normalize_scope(values.get("value", ""), values.get("type", ""))
+                    duplicate = next((s for s in target.get("scopes", []) if s["type"] == normalized["type"] and s["value"] == normalized["value"]), None)
+                    if duplicate:
+                        raise ValueError("This scope already exists on the target.")
+                    scope = {"id": uuid.uuid4().hex[:12], **normalized,
+                        "coverage": "wildcard" if normalized["type"] == "wildcard" else "exact",
+                        "coverage_reviewed": True,
+                        "authorization_status": "confirmed" if values.get("authorized") is True else "pending",
+                        "notes": str(values.get("notes", ""))[:2000], "expires_at": _expiry(values.get("expires_at", "")),
+                        "program_ref": str(values.get("program_ref", ""))[:300], "created_at": timestamp()}
+                    target.setdefault("scopes", []).append(scope)
+                    record_activity(state, "Added " + scope["type"] + " scope " + scope["value"])
+                    write_target(target, state)
+                    save_state(state)
+                    self._json({"target": target, "scope": scope})
+                    return
+                match = re.fullmatch(r"/api/scopes/([a-f0-9]{12})/(edit|confirm|delete|review)", path)
+                if match:
+                    scope_id, action = match.groups()
+                    target = next((item for item in state["targets"] if any(s["id"] == scope_id for s in item.get("scopes", []))), None)
+                    if not target:
+                        raise ValueError("Scope not found.")
+                    scope = next(s for s in target["scopes"] if s["id"] == scope_id)
+                    if action == "delete":
+                        if not values.get("confirm"):
+                            raise ValueError("Confirm scope deletion.")
+                        target["scopes"] = [s for s in target["scopes"] if s["id"] != scope_id]
+                        if target.get("default_scope_id") == scope_id:
+                            target["default_scope_id"] = target["scopes"][0]["id"] if target["scopes"] else ""
+                    elif action == "confirm":
+                        if scope.get("type") in {"root_domain", "wildcard"} and not scope.get("coverage_reviewed"):
+                            raise ValueError("Review exact or wildcard coverage before confirming this legacy scope.")
+                        if not values.get("authorized"):
+                            raise ValueError("Explicitly confirm that this scope is authorized and program eligibility has been reviewed.")
+                        scope["authorization_status"] = "confirmed"
+                    elif action == "review":
+                        if scope.get("type") != "root_domain" or scope.get("coverage_reviewed"):
+                            raise ValueError("Only an ambiguous legacy root-domain scope needs coverage review.")
+                        if not values.get("authorized"):
+                            raise ValueError("Explicitly confirm authorization for the reviewed scope boundary.")
+                        coverage = values.get("coverage")
+                        if coverage == "exact":
+                            normalized = normalize_scope(scope.get("value", ""), "root_domain")
+                        elif coverage == "wildcard":
+                            normalized = normalize_scope("*." + scope.get("value", ""), "wildcard")
+                        else:
+                            raise ValueError("Choose exact-domain or wildcard-subdomain coverage.")
+                        scope.update(normalized, coverage=coverage, coverage_reviewed=True,
+                                     authorization_status="confirmed")
+                    else:
+                        normalized = normalize_scope(values.get("value", scope["value"]), values.get("type", scope["type"]))
+                        changed_boundary = normalized["type"] != scope["type"] or normalized["value"] != scope["value"]
+                        reviewed = True if changed_boundary else scope.get("coverage_reviewed", normalized["type"] not in {"root_domain", "wildcard"})
+                        scope.update(normalized,
+                                     coverage="wildcard" if normalized["type"] == "wildcard" else "exact",
+                                     coverage_reviewed=reviewed,
+                                     notes=str(values.get("notes", scope.get("notes", "")))[:2000],
+                                     expires_at=_expiry(values.get("expires_at", scope.get("expires_at", ""))),
+                                     program_ref=str(values.get("program_ref", scope.get("program_ref", "")))[:300])
+                        if changed_boundary:
+                            scope["authorization_status"] = "confirmed" if values.get("authorized") is True else "pending"
+                    write_target(target, state)
+                    save_state(state)
+                    self._json({"target": target})
+                    return
+                match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/default-scope", path)
+                if match:
+                    target = next((item for item in state["targets"] if item["id"] == match.group(1)), None)
+                    scope_id = str(values.get("scope_id", ""))
+                    if not target or not any(s["id"] == scope_id for s in target.get("scopes", [])):
+                        raise ValueError("Choose a scope saved on this target.")
+                    target["default_scope_id"] = scope_id
+                    write_target(target, state)
+                    save_state(state)
+                    self._json({"target": target})
+                    return
+                match = re.fullmatch(r"/api/targets/([a-f0-9]{12})/program-import", path)
+                if match:
+                    target = next((item for item in state["targets"] if item["id"] == match.group(1)), None)
+                    if not target or not values.get("program"):
+                        raise ValueError("Target and extracted program record are required.")
+                    target.setdefault("program_imports", []).append(values["program"])
+                    write_target(target, state)
+                    save_state(state)
+                    self._json({"target": target})
+                    return
+                if path == "/api/findings":
+                    target = next((item for item in state["targets"] if item["id"] == values.get("target_id")), None)
+                    if not target:
+                        raise ValueError("Select a valid target.")
+                    finding = add_finding(state, values)
+                    record_activity(state, "Recorded finding: " + finding["title"][:80])
+                    write_target(target, state)
+                    save_state(state)
+                    self._json({"finding": finding})
+                    return
+                match = re.fullmatch(r"/api/delete/(target|finding|scan)", path)
+                if match:
+                    kind = match.group(1)
+                    if not values.get("confirm"):
+                        raise ValueError("Confirm this deletion.")
+                    if kind == "target":
+                        delete_target(state, str(values.get("target_id", "")))
+                        record_activity(state, "Deleted target and its local data folder")
+                    elif kind == "finding":
+                        delete_finding(state, str(values.get("finding_id", "")))
+                        record_activity(state, "Deleted local finding record")
+                    else:
+                        target = next((item for item in state["targets"] if item["id"] == values.get("target_id")), None)
+                        if not target:
+                            raise ValueError("Target not found.")
+                        delete_scan(target, str(values.get("scan_id", "")))
+                        write_target(target, state)
+                        record_activity(state, "Deleted local scan record")
+                    save_state(state)
+                    self._json({"ok": True, "state": state})
+                    return
+            self._json({"error": "Not found."}, 404)
+        except Exception as exc:
+            traceback.print_exc()
+            self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
+
+
+def main() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"ReconDeck {__import__('recondeck').__version__} at http://{HOST}:{PORT}")
+    print(f"Workspace: {DATA_DIR}")
+    print("Bound to loopback only. Use only targets you are authorized to assess. Stop with Ctrl+C.")
+    if os.environ.get("RECONDECK_OPEN_BROWSER", "1").lower() not in {"0", "false", "no"}:
+        try:
+            webbrowser.open(f"http://{HOST}:{PORT}")
+        except Exception:
+            pass
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
