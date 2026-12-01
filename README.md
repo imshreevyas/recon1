@@ -2,6 +2,18 @@
 
 ReconDeck is a local workbench for organizing authorized attack-surface reviews. The interface and Python server run on your computer; runtime dependencies use only the Python standard library. ReconDeck is not a vulnerability verdict engine. Scan output is evidence to review.
 
+## Screenshots
+
+**Synthetic demo data — not scan results.** These screenshots use reserved example domains and fictional local records. No DNS, HTTP, or other scans were run to create them.
+
+<p>
+  <img src="docs/images/recondeck-demo-findings.png" alt="ReconDeck Console with a synthetic training example finding" width="49%">
+  <img src="docs/images/recondeck-demo-targets.png" alt="Targets page showing a synthetic example target and saved demo session" width="49%">
+</p>
+<p>
+  <img src="docs/images/recondeck-demo-hosts-dns.png" alt="Console showing fictional example hosts and DNS and TLS evidence" width="98%">
+</p>
+
 ## Requirements
 
 - Declared Python range: 3.10–3.13 (64-bit recommended; reflected in the CI matrix). The exact Python version used for current Windows verification is not recorded.
@@ -18,22 +30,51 @@ Use the `python` command on Windows and `python3` on macOS/Linux only to create 
 
 ## Install and run
 
-Run these commands from the repository root. The launchers require the virtual environment created below.
+Follow these steps from a clean checkout. ReconDeck has been tested on Windows only; macOS and Linux instructions are provided for feedback and remain unverified.
 
 ### Windows (PowerShell)
 
+1. Install Python 3.10–3.13 from [python.org](https://www.python.org/downloads/). A 64-bit installer is recommended. If the installer offers **Add python.exe to PATH**, select it, then open a new PowerShell window.
+2. Get the source code. If Git is installed, run these commands from the folder where you want the project:
+
 ```powershell
+git clone https://github.com/imshreevyas/recon1.git
+cd recon1
+```
+
+   If you do not use Git, download and extract the source from [the repository page](https://github.com/imshreevyas/recon1), then open PowerShell in the extracted folder containing `README.md`.
+3. Confirm Python is available and create a project-specific environment. The version shown by the first command should be between 3.10 and 3.13:
+
+```powershell
+python --version
 python -m venv .venv
+```
+
+4. Install the declared runtime and development requirements into that environment:
+
+```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+5. Start ReconDeck:
+
+```powershell
 .\.venv\Scripts\python.exe app.py
 ```
 
-Alternatively, after setup, double-click `Run-ReconDeck.bat`.
+6. Open [http://127.0.0.1:8765](http://127.0.0.1:8765) in your browser. Keep the PowerShell window open while using ReconDeck; press **Ctrl+C** in it to stop the server. The server listens on loopback only.
+
+To run the test suite after installation, use:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+
 
 ### macOS and Linux (unverified)
 
-These commands are provided for community feedback; macOS and Linux have not yet been verified for this release.
+These commands are provided for community feedback; macOS and Linux have not yet been verified for this release. Install Python 3.10–3.13, open a terminal in the project folder, and run:
 
 ```sh
 python3 -m venv .venv
@@ -42,7 +83,7 @@ python3 -m venv .venv
 ./.venv/bin/python app.py
 ```
 
-Alternatively, after setup, run `./run-recondeck.sh`. If needed, make it executable with `chmod +x run-recondeck.sh`.
+Then open [http://127.0.0.1:8765](http://127.0.0.1:8765) and keep the terminal open. Press **Ctrl+C** to stop the server. Alternatively, after setup, run `./run-recondeck.sh`. If needed, make it executable with `chmod +x run-recondeck.sh`.
 
 The install and test steps require no third-party Python packages today. `requirements.txt` lists runtime dependencies; `requirements-dev.txt` includes it and records that tests use the standard library. The full suite command is `python -m unittest discover -s tests -v`, run through the virtual environment's Python executable as shown above.
 
