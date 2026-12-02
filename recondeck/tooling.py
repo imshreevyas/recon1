@@ -125,14 +125,14 @@ def _terminate_process_tree(process: subprocess.Popen, windows_job=None) -> None
         if process.poll() is None:
             process.kill()
         return
+    # Do not reap the group leader before the final signal. On POSIX, the
+    # leader PID is also the process-group ID; reaping it can let the OS reuse
+    # that ID, so killpg(SIGKILL) could target an unrelated group (EPERM).
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=0.25)
-    except subprocess.TimeoutExpired:
-        pass
+        return
+    time.sleep(0.25)
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:

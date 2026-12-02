@@ -50,6 +50,28 @@ class ToolingTests(unittest.TestCase):
             self.assertTrue(ready.exists())
             self.assertFalse(marker.exists(), "the child process continued after its parent timed out")
 
+    def test_posix_cleanup_sends_final_group_signal_before_reaping(self):
+        events = []
+
+        class Process:
+            pid = 12345
+
+            def wait(self, timeout=None):
+                events.append(("wait", timeout))
+
+        def record_signal(pgid, sig):
+            events.append(("signal", pgid, sig))
+
+        with patch("recondeck.tooling.os.killpg", side_effect=record_signal), \
+             patch("recondeck.tooling.time.sleep", side_effect=lambda seconds: events.append(("sleep", seconds))):
+            tooling._terminate_process_tree(Process())
+
+        self.assertEqual(events, [
+            ("signal", 12345, tooling.signal.SIGTERM),
+            ("sleep", 0.25),
+            ("signal", 12345, tooling.signal.SIGKILL),
+        ])
+
     def test_output_limit_cleans_up_child_process_tree(self):
         with tempfile.TemporaryDirectory() as folder:
             ready = Path(folder) / "child-ready"
