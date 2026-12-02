@@ -50,6 +50,7 @@ class ToolingTests(unittest.TestCase):
             self.assertTrue(ready.exists())
             self.assertFalse(marker.exists(), "the child process continued after its parent timed out")
 
+    @unittest.skipIf(tooling.os.name == "nt", "POSIX process groups only")
     def test_posix_cleanup_sends_final_group_signal_before_reaping(self):
         events = []
 

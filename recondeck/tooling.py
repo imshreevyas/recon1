@@ -137,6 +137,12 @@ def _terminate_process_tree(process: subprocess.Popen, windows_job=None) -> None
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Some restricted POSIX runners deny a group-wide SIGKILL after
+        # SIGTERM. Descendants have already received SIGTERM; still ensure the
+        # direct child cannot survive the cleanup.
+        if process.poll() is None:
+            process.kill()
 
 
 def _run(args: list[str], timeout: int = 12, input_text: str | None = None,
