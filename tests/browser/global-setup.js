@@ -13,13 +13,14 @@ function checkServer(port, expectedDataDir) {
       response.on('end', () => {
         try {
           const diagnostics = JSON.parse(body);
-          resolve(response.statusCode === 200 && path.resolve(diagnostics.data_dir).toLowerCase() === path.resolve(expectedDataDir).toLowerCase());
+          const matchesWorkspace = path.resolve(diagnostics.data_dir).toLowerCase() === path.resolve(expectedDataDir).toLowerCase();
+          resolve(response.statusCode === 200 && matchesWorkspace ? '' : `HTTP ${response.statusCode}; isolated workspace match: ${matchesWorkspace}`);
         }
-        catch { resolve(false); }
+        catch { resolve(`HTTP ${response.statusCode}; invalid diagnostics response`); }
       });
     });
     request.setTimeout(1000, () => request.destroy());
-    request.on('error', () => resolve(false));
+    request.on('error', error => resolve(`connection ${error.code || 'error'}`));
   });
 }
 
@@ -37,7 +38,7 @@ module.exports = async () => {
   const python = process.env.PYTHON || (fs.existsSync(localPython)
     ? localPython
     : (process.platform === 'win32' ? 'python' : 'python3'));
-  const child = spawn(python, ['app.py'], {
+  const child = spawn(python, ['-u', 'app.py'], {
     cwd: root,
     windowsHide: true,
     stdio: ['ignore', logFd, logFd],
@@ -50,16 +51,21 @@ module.exports = async () => {
       RECONDECK_DNS_RETRIES: '0',
     },
   });
+  let spawnError = '';
+  child.on('error', error => { spawnError = error.code || error.message; });
   fs.closeSync(logFd);
   fs.writeFileSync(stateFile, JSON.stringify({ pid: child.pid, dataDir, port }));
   const deadline = Date.now() + 15_000;
+  let lastHealthCheck = 'no response yet';
   while (Date.now() < deadline) {
+    if (spawnError) throw new Error(`Could not launch isolated ReconDeck server with configured Python (${spawnError}).`);
     if (child.exitCode !== null) throw new Error(`Isolated ReconDeck server exited with code ${child.exitCode}.`);
-    if (await checkServer(port, dataDir)) return;
+    lastHealthCheck = await checkServer(port, dataDir);
+    if (!lastHealthCheck) return;
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   try { process.kill(child.pid); } catch { /* startup failure may already have exited */ }
   fs.rmSync(dataDir, { recursive: true, force: true });
   fs.rmSync(stateFile, { force: true });
-  throw new Error(`Isolated ReconDeck server did not start on 127.0.0.1:${port}.`);
+  throw new Error(`Isolated ReconDeck server did not become ready on 127.0.0.1:${port}; last health check: ${lastHealthCheck}.`);
 };
