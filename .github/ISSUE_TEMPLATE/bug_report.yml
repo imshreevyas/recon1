@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a reproducible problem in ReconDeck
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic examples and sanitize all logs. Do not include credentials, tokens, private URLs, target data, notes, or scan evidence. Do not report suspected security vulnerabilities in this public form. SECURITY.md explains that maintainers must configure and verify a private reporting channel first.
+  - type: input
+    id: version
+    attributes:
+      label: ReconDeck version or commit
+      placeholder: e.g. release tag or short commit SHA
+    validations:
+      required: true
+  - type: input
+    id: operating_system
+    attributes:
+      label: Operating system and version
+    validations:
+      required: true
+  - type: input
+    id: python_version
+    attributes:
+      label: Python version
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: Include for interface issues
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use reserved example domains or another synthetic fixture.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or synthetic screenshots
+      description: Remove usernames, personal paths, hostnames, secrets, credentials, tokens, private target data, and scan evidence.
+      render: text
+    validations:
+      required: false

@@ -2,6 +2,10 @@ __pycache__/
 *.py[cod]
 .venv/
 .venv-*/
+node_modules/
+.playwright-browsers/
+playwright-report/
+test-results/
 recondeck-data/
 data/
 local-data/

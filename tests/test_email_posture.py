@@ -5,6 +5,7 @@ from unittest.mock import patch
 from recondeck.email_posture import (
     _encode_name,
     collect_email_posture,
+    is_registrable_root_domain,
     normalize_dkim_selectors,
     query_dns,
 )
@@ -33,6 +34,15 @@ def response_for(query, record_type, values=(), rcode=0):
 
 
 class EmailPostureTests(unittest.TestCase):
+    def test_email_posture_root_domain_classification_handles_common_multilabel_suffixes(self):
+        self.assertTrue(is_registrable_root_domain("example.com"))
+        self.assertTrue(is_registrable_root_domain("example.co.uk"))
+        self.assertFalse(is_registrable_root_domain("www.example.com"))
+        self.assertFalse(is_registrable_root_domain("www.example.co.uk"))
+        self.assertTrue(is_registrable_root_domain("example.github.io"))
+        self.assertFalse(is_registrable_root_domain("tenant.example.github.io"))
+        self.assertTrue(is_registrable_root_domain("bücher.de"))
+
     def test_passive_queries_parse_mx_and_chunked_txt_records_and_keep_wire_evidence(self):
         def exchange(_resolver, query, **_kwargs):
             record_type = "MX" if struct.unpack("!H", query[-4:-2])[0] == 15 else "TXT"
@@ -73,6 +83,21 @@ class EmailPostureTests(unittest.TestCase):
             resolver_error = query_dns("example.test", "MX")
         self.assertEqual(timed_out["status"], "timed_out")
         self.assertEqual(resolver_error["status"], "resolver_error")
+
+    def test_dns_timeout_retry_is_bounded_configurable_and_keeps_resolver_attribution(self):
+        calls = []
+        def exchange(resolver, query, **_kwargs):
+            calls.append(resolver)
+            if len(calls) == 1:
+                raise TimeoutError("synthetic timeout")
+            return response_for(query, "MX", [(10, "mx.example.test")])
+        with patch("recondeck.email_posture.system_dns_servers", return_value=["192.0.2.53"]), \
+             patch("recondeck.email_posture._dns_exchange", side_effect=exchange), \
+             patch.dict("os.environ", {"RECONDECK_DNS_TIMEOUT": "0.75", "RECONDECK_DNS_RETRIES": "1"}):
+            evidence = query_dns("example.test", "MX")
+        self.assertEqual(evidence["status"], "observed")
+        self.assertEqual(evidence["resolver"], "192.0.2.53")
+        self.assertEqual(calls, ["192.0.2.53", "192.0.2.53"])
 
     def test_collection_reports_spf_policy_dmarc_tags_and_only_explicit_dkim_selectors(self):
         calls = []

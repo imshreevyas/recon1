@@ -8,9 +8,10 @@ import ipaddress
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from .email_posture import collect_email_posture, normalize_dkim_selectors
+from .email_posture import collect_email_posture, is_registrable_root_domain, normalize_dkim_selectors
 from .scope import in_scope, normalize_scope, url_in_scope, resolve_public
 from .storage import timestamp
 from .tooling import run_tool
@@ -39,7 +40,23 @@ def _json_lines(output: str) -> list[dict]:
     return rows
 
 
-def build_scan_plan(scopes: list[dict], discoveries: dict[str, dict]) -> dict:
+def _annotate_module_coverage(modules: dict) -> None:
+    for details in modules.values():
+        status = details.get("status", "unknown")
+        details.setdefault("execution_status", status)
+        details.setdefault("reason_code", details.get("reason_code") or status)
+        count = next((details[key] for key in ("port_evidence_count", "records", "pages", "candidates", "candidate_count", "open_ports") if isinstance(details.get(key), int)), None)
+        details.setdefault("evidence_availability", "observed" if count and count > 0 else
+            "response_observed_no_matching_records" if status in {"absent", "empty"} else
+            "no_per_item_evidence" if status in {"completed", "incomplete"} else "not_collected")
+        details.setdefault("evaluated_items", details.get("scanned_hosts", details.get("evaluated_addresses", details.get("records", details.get("candidate_count", 0)))))
+        details.setdefault("discovered_items", details.get("candidate_count", details.get("candidates", details.get("records", 0))))
+        details.setdefault("not_evaluated_items", details.get("unevaluated_addresses", 0))
+        details.setdefault("coverage_limitations", details.get("detail") or details.get("error") or "")
+
+
+def build_scan_plan(scopes: list[dict], discoveries: dict[str, dict], exclusions: list[dict] | None = None,
+                    program_exclusions: list[dict] | None = None, unverified_candidates: list[str] | None = None) -> dict:
     """Filter passive candidates against only the explicitly selected scopes."""
     discovered: dict[str, set[str]] = {}
     for domain, data in discoveries.items():
@@ -49,24 +66,45 @@ def build_scan_plan(scopes: list[dict], discoveries: dict[str, dict]) -> dict:
             except ValueError:
                 continue
             discovered.setdefault(normalized, set()).add(domain)
+    exclusions = exclusions or []
+    excluded_host = lambda host: any(in_scope(host, item) for item in exclusions)
+    program_exclusions = program_exclusions or []
+    program_excluded_host = lambda host: any(in_scope(host, item) for item in program_exclusions)
     scope_hosts = {}
     authorized_candidates = set()
     explicit_hosts = set()
     for scope in scopes:
         kind, value = scope["type"], scope["value"]
         if kind == "wildcard":
-            allowed = {host for host in discovered if in_scope(host, scope)}
+            allowed = {host for host in discovered if in_scope(host, scope) and not excluded_host(host) and not program_excluded_host(host)}
             authorized_candidates.update(allowed)
         else:
             host = urlparse(value).hostname if kind == "url" else value
-            allowed = {host}
-            explicit_hosts.add(host)
+            allowed = set() if excluded_host(host) or program_excluded_host(host) else {host}
+            if allowed: explicit_hosts.add(host)
             if host in discovered:
                 authorized_candidates.add(host)
         scope_hosts[scope.get("id", value)] = sorted(allowed)
     discovered_hosts = set(discovered)
     authorized_hosts = explicit_hosts | authorized_candidates
-    excluded = discovered_hosts - authorized_candidates
+    explicitly_excluded = {host for host in discovered_hosts if excluded_host(host)}
+    program_excluded = {host for host in discovered_hosts if program_excluded_host(host)}
+    outside_scope = discovered_hosts - authorized_candidates - explicitly_excluded - program_excluded
+    unverified = set()
+    for candidate in unverified_candidates or []:
+        try:
+            normalized = normalize_scope(candidate, "hostname")["value"]
+        except ValueError:
+            continue
+        if normalized in discovered_hosts and normalized not in authorized_candidates | explicitly_excluded | program_excluded:
+            unverified.add(normalized)
+    outside_scope -= unverified
+    excluded = outside_scope | explicitly_excluded | program_excluded | unverified
+    candidate_states = {host: ("PROGRAM_EXCLUDED" if host in program_excluded else
+        "EXPLICITLY_EXCLUDED" if host in explicitly_excluded else
+        "AUTHORIZED" if host in authorized_candidates else
+        "UNVERIFIED_CANDIDATE" if host in unverified else "OUTSIDE_SELECTED_SCOPE")
+        for host in discovered_hosts}
     root_hosts = {scope["value"] for scope in scopes if scope["type"] == "root_domain"}
     crawl_starts = len(root_hosts & authorized_hosts)
     port_targets = len(root_hosts & authorized_hosts)
@@ -83,10 +121,17 @@ def build_scan_plan(scopes: list[dict], discoveries: dict[str, dict]) -> dict:
         "discovered_hosts": sorted(discovered_hosts),
         "authorized_candidates": sorted(authorized_candidates),
         "excluded_candidates": sorted(excluded),
+        "explicitly_excluded_candidates": sorted(explicitly_excluded),
+        "program_excluded_candidates": sorted(program_excluded),
+        "outside_selected_scope_candidates": sorted(outside_scope),
+        "unverified_candidates": sorted(unverified),
+        "candidate_states": candidate_states,
         "authorized_hosts": sorted(authorized_hosts),
         "scope_hosts": scope_hosts,
         "counts": {"discovered": len(discovered_hosts), "authorized": len(authorized_candidates),
-                   "excluded": len(excluded), "active_hosts": len(authorized_hosts)},
+                   "excluded": len(excluded), "active_hosts": len(authorized_hosts),
+                   "explicitly_excluded": len(explicitly_excluded), "program_excluded": len(program_excluded),
+                   "outside_selected_scope": len(outside_scope), "unverified": len(unverified)},
         "active_requests": active_counts,
         "discoveries": discoveries,
     }
@@ -99,23 +144,38 @@ def discover_candidates(scopes: list[dict], progress=None) -> dict:
     discoveries = {}
     for domain in domains:
         hosts, modules = set(), {}
-        try:
-            request = Request("https://crt.sh/?q=%25." + domain + "&output=json", headers={"User-Agent": "ReconDeck/0.3"})
-            with urlopen(request, timeout=8) as response:
-                records = json.loads(response.read(2_000_000).decode("utf-8", "replace"))
-            for row in records:
-                for name in row.get("name_value", "").splitlines():
-                    candidate = name.strip().lower().rstrip(".")
-                    if candidate.startswith("*."):
-                        continue
-                    try:
-                        hosts.add(normalize_scope(candidate, "hostname")["value"])
-                    except ValueError:
-                        continue
-            modules["certificate_transparency"] = {"status": "completed" if hosts else "empty"}
-        except Exception as exc:
-            modules["certificate_transparency"] = {"status": "timeout" if isinstance(exc, TimeoutError) else "unavailable",
-                                                    "detail": f"{type(exc).__name__}: {str(exc)[:240]}"}
+        ct_error = None
+        for attempt in range(2):
+            try:
+                request = Request("https://crt.sh/?q=%25." + domain + "&output=json", headers={"User-Agent": "ReconDeck/0.3"})
+                with urlopen(request, timeout=8) as response:
+                    records = json.loads(response.read(2_000_000).decode("utf-8", "replace"))
+                for row in records:
+                    for name in row.get("name_value", "").splitlines():
+                        candidate = name.strip().lower().rstrip(".")
+                        if candidate.startswith("*."):
+                            continue
+                        try:
+                            hosts.add(normalize_scope(candidate, "hostname")["value"])
+                        except ValueError:
+                            continue
+                modules["certificate_transparency"] = {"status": "completed" if hosts else "empty", "provider": "crt.sh", "attempts": attempt + 1, "candidate_count": len(hosts)}
+                ct_error = None
+                break
+            except HTTPError as exc:
+                body = exc.read(500).decode("utf-8", "replace") if hasattr(exc, "read") else ""
+                ct_error = {"status": "provider_error", "provider": "crt.sh", "reason_code": f"http_{exc.code}",
+                            "attempts": attempt + 1, "detail": f"Certificate transparency provider returned HTTP {exc.code}.", "error": body[:240]}
+                if exc.code < 500 or attempt == 1:
+                    break
+            except Exception as exc:
+                status = "timeout" if isinstance(exc, (TimeoutError,)) else "unavailable"
+                ct_error = {"status": status, "provider": "crt.sh", "reason_code": "timeout" if status == "timeout" else "provider_unavailable",
+                            "attempts": attempt + 1, "detail": f"{type(exc).__name__}: {str(exc)[:240]}"}
+                if attempt == 1:
+                    break
+        if ct_error:
+            modules["certificate_transparency"] = ct_error
         sub = run_tool("subfinder", ["-d", domain, "-silent"], timeout=150)
         sub_hosts = set()
         if sub.get("status") == "completed":
@@ -130,40 +190,82 @@ def discover_candidates(scopes: list[dict], progress=None) -> dict:
         discoveries[domain] = {"hosts": sorted(hosts), "modules": modules,
                                "raw": {"subfinder": sub.get("output", "")[:500_000]}}
         if progress:
-            progress("discovery", "completed", f"Passive discovery for {domain}: {len(hosts)} candidate hostname(s).")
+            cert_status = modules.get("certificate_transparency", {}).get("status")
+            partial = cert_status in {"provider_error", "timeout", "unavailable"}
+            progress("discovery", "partial" if partial else "completed",
+                     f"Passive discovery for {domain}: {len(hosts)} candidate hostname(s)." +
+                     (" Certificate transparency provider failed; inventory is partial." if partial else ""))
     return discoveries
 
 
-def prepare_scan(scopes: list[dict], progress=None) -> dict:
-    return build_scan_plan(scopes, discover_candidates(scopes, progress))
+def prepare_scan(scopes: list[dict], progress=None, exclusions: list[dict] | None = None,
+                 program_exclusions: list[dict] | None = None, unverified_candidates: list[str] | None = None) -> dict:
+    return build_scan_plan(scopes, discover_candidates(scopes, progress), exclusions, program_exclusions, unverified_candidates)
+
+
+def _scoped_http_request(initial_url: str, allowed_url, timeout: float = 7, max_redirects: int = 5) -> dict:
+    """Capture each redirect response and only follow destinations in the approved boundary."""
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, new_url):
+            return None
+    opener = build_opener(NoRedirect)
+    current, visited, hops = initial_url, set(), 0
+    while True:
+        if current in visited:
+            return {"status": None, "final_url": current, "headers": {}, "error": "Redirect loop detected.", "redirect_reason": "loop"}
+        visited.add(current)
+        try:
+            response = opener.open(Request(current, headers={"User-Agent": "ReconDeck/0.3 (authorized inventory)", "Accept": "text/html,*/*"}), timeout=timeout)
+        except HTTPError as exc:
+            response = exc
+        except Exception as exc:
+            return {"status": None, "final_url": current, "headers": {}, "error": f"{type(exc).__name__}: {exc}", "redirect_reason": "transport_failure"}
+        try:
+            status = getattr(response, "status", None) or getattr(response, "code", None)
+            headers_obj = response.headers
+            headers = {k: v[:500] for k, v in headers_obj.items() if k.lower() in {
+                "server", "content-type", "strict-transport-security", "content-security-policy",
+                "x-frame-options", "x-content-type-options", "referrer-policy", "permissions-policy",
+                "access-control-allow-origin", "location"}}
+            result = {"status": status, "final_url": current, "headers": headers, "server": headers_obj.get("Server", ""),
+                      "cookies": headers_obj.get_all("Set-Cookie", []) or [], "redirect_followed": hops > 0}
+            if status not in {301, 302, 303, 307, 308}:
+                reader = getattr(response, "read", None)
+                result["body_sample"] = reader(500_000).decode("utf-8", "replace") if reader else ""
+                return result
+            location = headers_obj.get("Location")
+            if not location:
+                result["redirect_reason"] = "missing_location"
+                return result
+            destination = urljoin(current, location)
+            parsed = urlparse(destination)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                result["redirect_reason"] = "malformed_location"
+                return result
+            if not allowed_url(destination):
+                result.update(redirect_reason="unauthorized_destination", redirect_destination=destination,
+                             redirect_detail="Redirect destination is outside the selected authorization scope and was not followed.")
+                return result
+            if destination in visited:
+                result["redirect_reason"] = "loop"
+                return result
+            if hops >= max_redirects:
+                result["redirect_reason"] = "redirect_limit"
+                return result
+            hops += 1
+            current = destination
+        finally:
+            try:
+                close = getattr(response, "close", None)
+                if close: close()
+            except OSError: pass
 
 
 def _http_snapshot(host_scope: str) -> dict:
-    result={"headers":{},"cookies":[],"status":None,"final_url":None,"error":None}
-    for initial in ("https://"+host_scope+"/", "http://"+host_scope+"/"):
-        try:
-            request=Request(initial,headers={"User-Agent":"ReconDeck/0.2 (authorized inventory)","Accept":"text/html,*/*"})
-            class ScopedRedirect(HTTPRedirectHandler):
-                def redirect_request(self, req, fp, code, msg, headers, new_url):
-                    if not in_scope(urlparse(new_url).hostname or "", host_scope):
-                        return None
-                    return super().redirect_request(req, fp, code, msg, headers, new_url)
-            with build_opener(ScopedRedirect).open(request,timeout=7) as response:
-                final=response.geturl(); final_host=(urlparse(final).hostname or "").lower()
-                if not in_scope(final_host,host_scope):
-                    result["error"]="Redirect left the approved domain scope; stopped following it."
-                    return result
-                headers=response.headers
-                result.update(status=response.status,final_url=final,server=headers.get("Server",""),
-                    headers={k:v[:500] for k,v in headers.items() if k.lower() in {
-                        "server","content-type","strict-transport-security","content-security-policy",
-                        "x-frame-options","x-content-type-options","referrer-policy","permissions-policy",
-                        "access-control-allow-origin","location"}},
-                    cookies=headers.get_all("Set-Cookie",[]) or [])
-                result["body_sample"]=response.read(500_000).decode("utf-8","replace")
-                return result
-        except Exception as exc:
-            result["error"]=f"{type(exc).__name__}: {exc}"
+    for initial in ("https://" + host_scope + "/", "http://" + host_scope + "/"):
+        result = _scoped_http_request(initial, lambda url: in_scope(urlparse(url).hostname or "", host_scope))
+        if result.get("status") is not None or result.get("redirect_reason") not in {None, "transport_failure"}:
+            return result
     return result
 
 
@@ -204,31 +306,25 @@ def _narrow_scan(scope: dict, progress=None, dkim_selectors=None) -> dict:
         result["modules"]["dns"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
         emit("DNS", "error", result["modules"]["dns"]["error"])
     request_url = value if scope["type"] == "url" else "https://" + host_scope + "/"
-    class ScopedRedirect(HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, new_url):
-            allowed = url_in_scope(new_url, scope) if scope["type"] == "url" else in_scope(urlparse(new_url).hostname or "", scope)
-            if not allowed:
-                return None
-            return super().redirect_request(req, fp, code, msg, headers, new_url)
-    try:
-        req = Request(request_url, headers={"User-Agent": "ReconDeck/0.3 (authorized inventory)", "Accept": "text/html,*/*"})
-        with build_opener(ScopedRedirect).open(req, timeout=7) as response:
-            final_url = response.geturl()
-            allowed = url_in_scope(final_url, scope) if scope["type"] == "url" else in_scope(urlparse(final_url).hostname or "", scope)
-            if not allowed:
-                raise ValueError("Redirect left the selected authorized scope.")
-            result["http"] = {"status": response.status, "final_url": final_url,
-                "headers": {k: v[:500] for k, v in response.headers.items() if k.lower() in {"server", "content-type", "strict-transport-security", "content-security-policy", "x-frame-options"}},
-                "cookies": response.headers.get_all("Set-Cookie", []) or []}
-            http_status = "blocked" if response.status in {401, 403, 429} else "completed"
-            result["modules"]["http"] = {"status": http_status, "detail": f"HTTP {response.status}"}
-            emit("HTTP", http_status, f"HTTP {response.status}")
-            result["pages"] = [final_url]
-    except Exception as exc:
-        result["http"] = {"error": f"{type(exc).__name__}: {exc}"}
-        error_status = "timeout" if isinstance(exc, TimeoutError) else "error"
-        result["modules"]["http"] = {"status": error_status, "error": result["http"]["error"]}
-        emit("HTTP", error_status, result["http"]["error"])
+    allowed = lambda url: url_in_scope(url, scope) if scope["type"] == "url" else in_scope(urlparse(url).hostname or "", scope)
+    http_result = _scoped_http_request(request_url, allowed)
+    result["http"] = http_result
+    if http_result.get("status") is not None:
+        code = http_result["status"]
+        http_status = "blocked" if code in {401, 403, 429} else "completed"
+        detail = f"HTTP {code}"
+        if http_result.get("redirect_reason") == "unauthorized_destination":
+            detail += "; redirect not followed because its destination is outside the selected scope."
+        elif http_result.get("redirect_reason"):
+            detail += f"; redirect handling stopped: {http_result['redirect_reason']}."
+        result["modules"]["http"] = {"status": http_status, "detail": detail, "reason_code": http_result.get("redirect_reason")}
+        emit("HTTP", http_status, detail)
+        result["pages"] = [http_result.get("final_url", request_url)]
+    else:
+        error_text = http_result.get("error", "HTTP request returned no response.")
+        error_status = "timeout" if "Timeout" in error_text else "error"
+        result["modules"]["http"] = {"status": error_status, "error": error_text}
+        emit("HTTP", error_status, error_text)
     for name in ("certificate_transparency", "subfinder", "dnsx", "httpx", "katana", "nmap"):
         result["modules"][name] = {"status": "not_run", "detail": "Skipped for this exact host/URL scope to prevent scope expansion."}
         emit(name, "not_run", result["modules"][name]["detail"])
@@ -292,6 +388,7 @@ def run_scan(target: dict, scopes: list[dict] | None = None, progress=None, dkim
     if len(results) == 1:
         results[0]["authorization_plan"] = authorization_plan
         results[0]["scopes"] = selected
+        _annotate_module_coverage(results[0].setdefault("modules", {}))
         return results[0]
     if len(results) > 1:
         modules = {}
@@ -314,6 +411,7 @@ def run_scan(target: dict, scopes: list[dict] | None = None, progress=None, dkim
                                     "detail": "Mail DNS evidence is listed separately for each selected scope; narrow scopes are not queried."},
                   "authorization_plan": authorization_plan,
                   "assistant": ["Each selected scope is reported separately; missing narrow-scope modules are marked not run."]}
+        _annotate_module_coverage(result["modules"])
         return result
     raise ValueError("Select at least one confirmed scope.")
 
@@ -331,20 +429,34 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
     candidate_hosts = set(discovery.get("hosts", []))
     allowed_hosts = {host for host in authorization_plan.get("scope_hosts", {}).get(selected_scope.get("id", host_scope), [host_scope])
                      if in_scope(host, selected_scope)}
-    allowed_hosts.add(host_scope)
+    allowed_hosts.intersection_update(authorization_plan.get("authorized_hosts", []))
     result["authorization_plan"] = {key: authorization_plan.get(key) for key in ("counts", "active_requests", "authorized_hosts", "excluded_candidates")}
     result["discovered_candidates"] = sorted(candidate_hosts)
     result["authorized_hosts"] = sorted(allowed_hosts)
-    emit("email_posture", "running", f"Querying passive mail DNS for exact authorized domain {host_scope}.")
-    try:
-        result["email_posture"] = collect_email_posture(host_scope, dkim_selectors)
-        result["modules"]["email_posture"] = {"status": result["email_posture"]["status"],
-            "queried_domain": host_scope, "detail": result["email_posture"]["detail"]}
-    except Exception as exc:
-        result["email_posture"] = {"status": "unavailable", "queried_domain": host_scope,
-            "collected_at": timestamp(), "detail": f"Email posture collection failed: {type(exc).__name__}: {str(exc)[:240]}"}
-        result["modules"]["email_posture"] = {"status": "unavailable", "queried_domain": host_scope,
-            "detail": result["email_posture"]["detail"]}
+    counts = authorization_plan.get("counts", {})
+    result["inventory"] = {"discovered_candidates": len(candidate_hosts), "authorized_hosts": len(allowed_hosts),
+        "program_excluded": counts.get("program_excluded", 0), "explicitly_excluded": counts.get("explicitly_excluded", 0),
+        "outside_selected_scope": counts.get("outside_selected_scope", counts.get("excluded", 0)),
+        "unverified_candidates": counts.get("unverified", 0), "display_limit": 200}
+    if not is_registrable_root_domain(host_scope):
+        detail = "Not run: the exact authorized hostname is not a recognized registrable root domain; email posture does not expand to its parent domain."
+        result["email_posture"] = {"status": "not_applicable", "queried_domain": host_scope, "detail": detail}
+        result["modules"]["email_posture"] = {"status": "not_applicable", "queried_domain": host_scope, "detail": detail}
+    elif host_scope not in allowed_hosts:
+        detail = "Not run: the exact root domain is excluded from active checks by the selected scope exclusions."
+        result["email_posture"] = {"status": "not_run", "queried_domain": host_scope, "detail": detail}
+        result["modules"]["email_posture"] = {"status": "not_run", "queried_domain": host_scope, "detail": detail}
+    else:
+        emit("email_posture", "running", f"Querying passive mail DNS for exact authorized root domain {host_scope}.")
+        try:
+            result["email_posture"] = collect_email_posture(host_scope, dkim_selectors)
+            result["modules"]["email_posture"] = {"status": result["email_posture"]["status"],
+                "queried_domain": host_scope, "detail": result["email_posture"]["detail"]}
+        except Exception as exc:
+            result["email_posture"] = {"status": "unavailable", "queried_domain": host_scope,
+                "collected_at": timestamp(), "detail": f"Email posture collection failed: {type(exc).__name__}: {str(exc)[:240]}"}
+            result["modules"]["email_posture"] = {"status": "unavailable", "queried_domain": host_scope,
+                "detail": result["email_posture"]["detail"]}
     emit("email_posture", result["modules"]["email_posture"]["status"], result["modules"]["email_posture"]["detail"])
     result["modules"].update(discovery.get("modules", {}))
     result["raw"].update(discovery.get("raw", {}))
@@ -359,17 +471,25 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
 
     # Candidates are displayed as passive evidence, but only the prepared allowlist is resolved.
     host_rows=[]
-    ordered_hosts = [host_scope, *sorted(all_hosts - {host_scope})[:199]]
+    ordered_hosts = [host_scope, *sorted(allowed_hosts - {host_scope}), *sorted(all_hosts - allowed_hosts - {host_scope})]
+    ordered_hosts = ordered_hosts[:200]
+    result["inventory"]["displayed_candidates"] = len(ordered_hosts)
+    result["inventory"]["not_displayed_candidates"] = max(0, len(all_hosts) - len(ordered_hosts))
     for name in ordered_hosts:
         if name not in allowed_hosts:
+            classification = authorization_plan.get("candidate_states", {}).get(name, "OUTSIDE_SELECTED_SCOPE")
+            reason = {"PROGRAM_EXCLUDED": "Program policy exclusion; not resolved or evaluated.",
+                      "EXPLICITLY_EXCLUDED": "Explicit project exclusion; not resolved or evaluated.",
+                      "UNVERIFIED_CANDIDATE": "Unverified imported candidate; not resolved or evaluated.",
+                      "OUTSIDE_SELECTED_SCOPE": "Outside the selected scopes; not resolved or evaluated."}.get(classification, "Outside selected scope; not resolved or evaluated.")
             host_rows.append({"host": name, "ips": [], "source": ", ".join(sorted(host_sources.get(name, {"discovered candidate"}))),
-                              "authorization_status": "excluded", "dns_error": "Excluded before DNS resolution: outside the confirmed selected scope."})
+                              "authorization_status": "excluded", "authorization_classification": classification, "dns_error": reason})
             continue
         try: ips=resolve_public(name)
         except OSError as exc: ips=[]; dns_error=f"{type(exc).__name__}: {exc}"
         else: dns_error=""
         host_rows.append({"host":name,"ips":ips,"source":", ".join(sorted(host_sources.get(name,{"authorized scope"}))),
-                          "authorization_status": "authorized", "dns_error":dns_error})
+                          "authorization_status": "authorized", "authorization_classification": "AUTHORIZED", "dns_error":dns_error})
     result["hosts"]=host_rows
     result["dns"]["ips"]=next((row["ips"] for row in host_rows if row["host"]==host_scope),[])
     dns_input="\n".join(sorted(allowed_hosts))
@@ -399,9 +519,11 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
         if target_row["ips"] and target_row["dns_error"]:
             target_row["dns_error"]="Resolved by dnsx; system resolver failed."
     result["dns"]["ips"]=host_index.get(host_scope,{}).get("ips",[])
+    result["inventory"]["dns_resolved_hosts"] = sum(1 for row in host_rows if row["ips"])
 
     # Probe only hosts resolved to public addresses and discovered within scope.
     resolved=[row["host"] for row in host_rows if row["ips"] and row["host"] in allowed_hosts]
+    result["inventory"]["hosts_evaluated"] = len(resolved)
     # Keep httpx redirect following disabled; Location clues are evidence only.
     http=run_tool("httpx",["-silent","-json","-status-code","-title","-tech-detect","-web-server","-ip","-tls-grab","-rate-limit","2","-threads","2"],
                   input_text="\n".join(resolved),timeout=180) if resolved else {"status":"not_run","runtime":"none","error":"No authorized host with a public address."}
@@ -434,31 +556,61 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
 
     # Nmap uses unprivileged TCP connect probes, only against root-host public IPs.
     root_ips=result["dns"]["ips"][:4]
-    if root_ips:
-        nmap=run_tool("nmap",["-sT","-Pn","-n","-T2","--top-ports","100","--max-retries","1",
-            "--scan-delay","50ms","--host-timeout","45s","-oX","-",*root_ips],timeout=220)
-        result["ports"]=_parse_nmap(nmap.get("output",""))
-    else:
-        nmap={"status":"not_run","runtime":"none","error":"No public root-host IP resolved."}
-    nmap_xml=nmap.get("output","")
-    try:
-        nmap_root=ET.fromstring(nmap_xml)
-        host_nodes=nmap_root.findall("host")
-        port_data_present=any(host.find("ports") is not None for host in host_nodes)
-        scanned_hosts=len(host_nodes)
-    except ET.ParseError:
-        port_data_present=False
-        scanned_hosts=0
-    nmap_status=nmap.get("status")
-    nmap_detail=f"Scanned {len(root_ips)} of {len(result['dns']['ips'])} resolved root IPs; top 100 TCP ports only."
+    nmap_runs=[]; scanned_hosts=0; port_data_present=False; address_results=[]; port_evidence=[]
+    for version in (4, 6):
+        family_ips=[]
+        for value in root_ips:
+            try:
+                if ipaddress.ip_address(value).version == version: family_ips.append(value)
+            except ValueError:
+                continue
+        if not family_ips: continue
+        args=["-sT","-Pn","-n","-T2","--top-ports","100","--max-retries","1",
+            "--scan-delay","50ms","--host-timeout","45s","-oX","-"]
+        if version == 6: args.append("-6")
+        nmap_runs.append({"family": f"ipv{version}", "ips": family_ips,
+            "result": run_tool("nmap", [*args, *family_ips], timeout=220)})
+    result["ports"]=[]
+    for run in nmap_runs:
+        output=run["result"].get("output", "")
+        result["ports"].extend(_parse_nmap(output))
+        try:
+            host_nodes=ET.fromstring(output).findall("host")
+            for host_node in host_nodes:
+                address = next((item.get("addr") for item in host_node.findall("address") if item.get("addrtype") in {"ipv4", "ipv6"}), "")
+                state_node = host_node.find("status")
+                port_nodes = host_node.findall(".//port")
+                extra_nodes = host_node.findall(".//extraports")
+                port_data_present = port_data_present or bool(port_nodes or extra_nodes)
+                address_results.append({"ip": address, "host_state": state_node.get("state") if state_node is not None else "unknown",
+                    "ports_reported": len(port_nodes), "aggregated_port_states": [{"state": node.get("state"), "count": node.get("count")} for node in extra_nodes]})
+                for port_node in port_nodes:
+                    state_node = port_node.find("state"); service_node = port_node.find("service")
+                    port_evidence.append({"ip": address, "port": int(port_node.get("portid", "0")),
+                        "protocol": port_node.get("protocol", "tcp"), "state": state_node.get("state", "unknown") if state_node is not None else "unknown",
+                        "service": service_node.get("name", "unknown") if service_node is not None else "unknown"})
+            scanned_hosts += len(host_nodes)
+        except ET.ParseError:
+            pass
+    nmap_status = "not_run" if not nmap_runs else ("completed" if all(run["result"].get("status") == "completed" for run in nmap_runs) else "incomplete")
+    nmap_runtime = ", ".join(dict.fromkeys(run["result"].get("runtime", "none") for run in nmap_runs)) or "none"
+    nmap_error = "; ".join(f"{run['family']}: {run['result'].get('error')}" for run in nmap_runs if run["result"].get("error"))
+    nmap_detail=f"Scanned {sum(len(run['ips']) for run in nmap_runs)} of {len(result['dns']['ips'])} resolved root IPs across separate IPv4/IPv6 invocations; top 100 TCP ports only."
     if nmap_status=="completed" and not port_data_present:
         nmap_status="incomplete"
         nmap_detail += " Nmap returned no per-port evidence, so zero open ports cannot be concluded."
-    elif nmap_status=="completed" and len(root_ips)<len(result["dns"]["ips"]):
+    elif nmap_status=="completed" and scanned_hosts < sum(len(run['ips']) for run in nmap_runs):
+        nmap_status="incomplete"
+        nmap_detail += " Nmap did not return host and port evidence for every address supplied."
+    elif nmap_status in {"completed", "incomplete"} and sum(len(run['ips']) for run in nmap_runs)<len(result["dns"]["ips"]):
         nmap_status="incomplete"
         nmap_detail += " Remaining resolved IPs were not scanned."
-    result["modules"]["nmap"]={"status":nmap_status,"runtime":nmap.get("runtime"),"open_ports":len(result["ports"]),"scanned_hosts":scanned_hosts,"detail":nmap_detail,"error":nmap.get("error")}
-    result["raw"]["nmap"]=nmap.get("output","")[:1_000_000]
+    result["modules"]["nmap"]={"status":nmap_status,"runtime":nmap_runtime,"open_ports":len(result["ports"]),"scanned_hosts":scanned_hosts,"evaluated_addresses":sum(len(run['ips']) for run in nmap_runs),"unevaluated_addresses":max(0,len(result["dns"]["ips"])-sum(len(run['ips']) for run in nmap_runs)),"detail":nmap_detail,"error":nmap_error}
+    result["modules"]["nmap"].update(port_evidence_count=len(port_evidence), per_address=address_results,
+        coverage_limitations="" if nmap_status == "completed" else nmap_detail,
+        evidence_availability="observed" if port_data_present else "no_per_port_evidence")
+    result["port_evidence"] = port_evidence
+    result["raw"]["nmap"]=json.dumps([{**{key: run[key] for key in ("family", "ips")}, "output": run["result"].get("output", "")[:500_000]} for run in nmap_runs])[:1_000_000]
     emit("nmap", nmap_status, nmap_detail)
 
     # Crawl one canonical root URL with same-registrable-domain scope and strict request limits.
@@ -500,8 +652,13 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
     result["http" ]=snapshot
     snapshot_error = str(snapshot.get("error", ""))
     snapshot_status = "blocked" if snapshot.get("status") in {401, 403, 429} else ("completed" if snapshot.get("status") else ("timeout" if "timeout" in snapshot_error.lower() else "error"))
-    result["modules"]["http_snapshot"] = {"status": snapshot_status,
-        "detail": f"HTTP {snapshot.get('status')}" if snapshot.get("status") else snapshot.get("error", "No HTTP response evidence.")}
+    snapshot_detail = f"HTTP {snapshot.get('status')}" if snapshot.get("status") else snapshot.get("error", "No HTTP response evidence.")
+    if snapshot.get("redirect_reason") == "unauthorized_destination":
+        snapshot_detail += "; redirect location recorded but not followed because it is outside the selected scope."
+    elif snapshot.get("redirect_reason"):
+        snapshot_detail += f"; redirect handling stopped: {snapshot['redirect_reason']}."
+    result["modules"]["http_snapshot"] = {"status": snapshot_status, "reason_code": snapshot.get("redirect_reason"),
+        "detail": snapshot_detail, "evidence_availability": "observed" if snapshot.get("status") else "not_collected"}
     emit("http_snapshot", snapshot_status, result["modules"]["http_snapshot"]["detail"])
     body=snapshot.pop("body_sample","")
     script_parser=LinkParser()
@@ -541,6 +698,19 @@ def _run_domain_scan(target: dict, selected_scope: dict, progress=None, dkim_sel
     result["assistant"].append("Tool output is evidence, not a vulnerability verdict. Review raw output and validate findings manually.")
     required=("certificate_transparency","subfinder","dnsx","httpx","http_snapshot","nmap","katana","email_posture")
     result["status"]="completed" if all(result["modules"].get(key,{}).get("status")=="completed" for key in required) else "partial"
+    for name, details in result["modules"].items():
+        status = details.get("status", "unknown")
+        details.setdefault("execution_status", status)
+        details.setdefault("reason_code", details.get("reason_code") or status)
+        count = next((details[key] for key in ("port_evidence_count", "records", "pages", "candidates", "candidate_count", "open_ports") if isinstance(details.get(key), int)), None)
+        if not details.get("evidence_availability"):
+            details["evidence_availability"] = ("observed" if count and count > 0 else
+                "response_observed_no_matching_records" if status in {"absent", "empty"} else
+                "no_per_item_evidence" if status in {"completed", "incomplete"} else "not_collected")
+        details.setdefault("evaluated_items", details.get("scanned_hosts", details.get("evaluated_addresses", details.get("records", details.get("candidate_count", 0)))))
+        details.setdefault("discovered_items", details.get("candidate_count", details.get("candidates", details.get("records", 0))))
+        details.setdefault("not_evaluated_items", details.get("unevaluated_addresses", 0))
+        details.setdefault("coverage_limitations", details.get("detail") or details.get("error") or "")
     result["scopes"]=[selected_scope]
     for name, details in result["modules"].items():
         if name not in {"certificate_transparency", "subfinder", "dnsx", "httpx", "nmap", "katana", "email_posture"}:

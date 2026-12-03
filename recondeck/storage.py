@@ -74,13 +74,43 @@ def record_activity(state: dict, message: str) -> None:
     state["activity"] = state["activity"][:100]
 
 
-def create_target(state: dict, name: str, domain: str) -> dict:
-    scope_id = uuid.uuid4().hex[:12]
-    target = {"id": uuid.uuid4().hex[:12], "name": name.strip()[:100] or domain,
-              "domain": domain, "created_at": timestamp(), "recon": None,
-              "scopes": [{"id": scope_id, "type": "root_domain", "value": domain,
-                  "coverage": "exact", "coverage_reviewed": True,
-                  "authorization_status": "confirmed", "notes": "", "expires_at": "", "program_ref": "", "created_at": timestamp()}],
+def create_target(state: dict, name: str, domain: str, *, description: str = "",
+                  program_url: str = "", program_ref: str = "", authorization_notes: str = "",
+                  scope_type: str = "root_domain", scope_value: str = "",
+                  additional_scopes: list[dict] | None = None) -> dict:
+    """Create a workspace project without granting authorization to its scope."""
+    normalized = normalize_scope(scope_value or domain, scope_type)
+    if any(str(item.get("name", "")).strip().casefold() == str(name).strip().casefold()
+           for item in state.get("targets", [])):
+        raise ValueError("A project with this name already exists.")
+    if not str(name).strip():
+        raise ValueError("Enter a project name.")
+    rows = [{"type": scope_type, "value": scope_value or domain, "excluded": False}, *(additional_scopes or [])]
+    scope_records = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Additional scopes must be provided as scope records.")
+        item = normalize_scope(row.get("value", ""), row.get("type", ""))
+        excluded = row.get("excluded") is True
+        key = (item["type"], item["value"], excluded)
+        if key in seen:
+            raise ValueError(f"Duplicate {'exclusion' if excluded else 'scope'}: {item['value']}.")
+        seen.add(key)
+        scope_id = uuid.uuid4().hex[:12]
+        scope_records.append({"id": scope_id, **item,
+            "coverage": "wildcard" if item["type"] == "wildcard" else "exact", "coverage_reviewed": True,
+            "excluded": excluded,
+            "authorization_status": "excluded" if excluded else "pending",
+            "notes": str(row.get("notes", authorization_notes if not excluded else ""))[:2000],
+            "expires_at": "", "program_ref": str(row.get("program_ref", program_ref))[:300], "created_at": timestamp()})
+    scope_id = scope_records[0]["id"]
+    target = {"id": uuid.uuid4().hex[:12], "name": name.strip()[:100],
+              "domain": normalized["value"], "description": str(description).strip()[:2000],
+              "program_url": str(program_url).strip()[:1000], "program_ref": str(program_ref).strip()[:300],
+              "authorization_notes": str(authorization_notes).strip()[:2000],
+              "created_at": timestamp(), "recon": None,
+              "scopes": scope_records,
               "default_scope_id": scope_id, "recon_history": []}
     folder = DATA_DIR / target["id"]
     folder.mkdir(parents=True, exist_ok=True)
@@ -152,7 +182,8 @@ def save_scan(target: dict, result: dict, update_current: bool = True) -> dict:
     target.setdefault("recon_history", []).append({"id": scan_id, "scanned_at": result.get("scanned_at"),
         "started_at": result.get("started_at"), "completed_at": result.get("completed_at"),
         "scan_type": result.get("scan_type", "scope"), "status": result.get("status"),
-        "scopes": result.get("scopes", []), "selected_scope_snapshots": result.get("selected_scope_snapshots", [])})
+        "scopes": result.get("scopes", []), "selected_scope_snapshots": result.get("selected_scope_snapshots", []),
+        "modules": result.get("modules", {})})
     if update_current:
         target["recon"] = result
     return target["recon_history"][-1]

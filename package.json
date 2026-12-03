@@ -1,0 +1,9 @@
+{
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  },
+  "scripts": {
+    "install:browser": "node tests/browser/install-browser.js",
+    "test:browser": "node tests/browser/run.js"
+  }
+}
