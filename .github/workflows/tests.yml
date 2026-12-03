@@ -45,6 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: setup-python
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
@@ -58,6 +59,8 @@ jobs:
       - name: Install Chromium
         run: npm run install:browser
       - name: Run isolated browser acceptance suite
+        env:
+          PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: npm run test:browser
       - name: Upload synthetic browser screenshots and traces
         if: always()
