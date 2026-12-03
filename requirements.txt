@@ -1,1 +1,2 @@
-# ReconDeck uses Python's standard library; no pip packages are required.
+# Small pure-Python parser with the maintained Public Suffix List bundled.
+publicsuffixlist==1.1.2.20261201

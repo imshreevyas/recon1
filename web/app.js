@@ -1,8 +1,9 @@
 "use strict";
 
 let state = { targets: [], findings: [], activity: [] };
+let stateLoadToken = 0;
 let current = null;
-let scanBusy = false, importBusy = false, setupBusy = false;
+let scanBusy = false, importBusy = false, setupBusy = false, setupCheckBusy = false, targetCreateBusy = false, workspaceResetBusy = false;
 let modalReturnFocus = null;
 let notes = [], openNoteIds = [], activeNoteId = "";
 let noteStorageContext = "", noteLoadToken = 0, noteLoadingContext = "", noteLoadFailedContext = "";
@@ -10,9 +11,16 @@ let legacyNotes = null;
 let activeSession = null, activeSessionTargetId = "", selectedSessionId = "", selectedResultScope = "all", sessionLoadToken = 0, sessionLoadError = "", sessionLoadErrorCode = "", failedSessionKey = "", loadingSessionKey = "";
 let reportSessionTargetId = "", reportSessionId = "", reportBusy = false;
 let scanPreparation = null;
+let candidateLimit = 100;
+let scanPreparingTimer = null;
+let activeScanJobId = "", scanCancelRequested = false;
+let editingScopeId = "";
+let workspaceStats = null;
 const $ = id => document.getElementById(id);
 const terminalEvents = new Map();
 const pendingRequests = new Set();
+let lastInvokedButton = null;
+document.addEventListener("click", event => { lastInvokedButton = event.target.closest("button"); }, true);
 const iconPaths = {
   open: '<path d="M2.5 2.5h7l4 4v7h-11zM9.5 2.5v4h4M5 9h6M5 11.5h6"/>',
   close: '<path d="m4 4 8 8M12 4l-8 8"/>',
@@ -57,16 +65,21 @@ const noteAutosaver = new window.NotesAutosaver(
   }
 );
 
-async function api(path, body) {
+async function api(path, body, timeoutMs = 30000) {
   const key = body === undefined ? "" : path.split("?")[0];
   if (key && pendingRequests.has(key)) throw Error("This action is already running.");
   if (key) pendingRequests.add(key);
+  const controller = new AbortController();
+  const requestTimer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const response = await fetch(path, body === undefined ? { signal: controller.signal } : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: controller.signal });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw Object.assign(Error(data.error || `Local server returned HTTP ${response.status}`), { code: data.code || "", status: response.status });
     return data;
-  } finally { if (key) pendingRequests.delete(key); }
+  } catch (error) {
+    if (controller.signal.aborted) throw Error(`Local request timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
+    throw error;
+  } finally { clearTimeout(requestTimer); if (key) pendingRequests.delete(key); }
 }
 function esc(value = "") { return String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
 function statusLabel(value = "unknown") {
@@ -75,6 +88,34 @@ function statusLabel(value = "unknown") {
   return labels[key] || String(value).replace(/[_-]+/g, " ").replace(/\b\w/g, letter => letter.toUpperCase());
 }
 function statusKey(value = "unknown") { return String(value).toLowerCase().replace(/[^a-z0-9_-]/g, "-"); }
+function moduleSummary(modules = {}) {
+  const entries = Object.entries(modules || {});
+  if (!entries.length) return '<p class="empty-state compact-empty">Module details were not recorded in this historical session.</p>';
+  const groups = { Completed: [], Partial: [], Failed: [], "Timed out": [], Skipped: [], Pending: [] };
+  for (const [name, detail] of entries) {
+    const status = String(detail?.status || "unknown").toLowerCase();
+    const label2 = ["completed", "empty", "observed", "absent"].includes(status) ? "Completed"
+      : ["partial", "incomplete", "provider_error"].includes(status) ? "Partial"
+        : ["failed", "error", "unavailable", "resolver_error", "malformed"].includes(status) ? "Failed"
+          : ["timeout", "timed_out"].includes(status) ? "Timed out"
+            : ["not_run", "not_applicable", "skipped", "excluded"].includes(status) ? "Skipped" : "Pending";
+    const execution = detail?.execution_status || status;
+    const evidence = detail?.evidence_availability || (detail?.records || detail?.pages || detail?.open_ports ? "observed" : "not recorded");
+    const evaluated = detail?.evaluated_items != null ? ` · ${esc(detail.evaluated_items)} evaluated` : "";
+    const discovered = detail?.discovered_items != null ? ` · ${esc(detail.discovered_items)} discovered` : "";
+    const notEvaluated = detail?.not_evaluated_items ? ` · ${esc(detail.not_evaluated_items)} not evaluated` : "";
+    const limitation = detail?.coverage_limitations || detail?.detail || detail?.error || "";
+    groups[label2].push(`<li><b>${esc(moduleLabel(name))}:</b> Execution ${esc(statusLabel(execution))} · Evidence ${esc(statusLabel(evidence))}${evaluated}${discovered}${notEvaluated}${limitation ? ` · Coverage: ${esc(limitation)}` : ""}${detail?.reason_code ? ` · Reason: ${esc(detail.reason_code)}` : ""}</li>`);
+    continue;
+    const label = ["completed", "empty", "observed", "absent"].includes(status) ? "Completed"
+      : ["partial", "incomplete", "provider_error"].includes(status) ? "Partial"
+      : ["failed", "error", "unavailable", "resolver_error", "malformed"].includes(status) ? "Failed"
+        : ["timeout", "timed_out"].includes(status) ? "Timed out"
+          : ["not_run", "not_applicable", "skipped", "excluded"].includes(status) ? "Skipped" : "Pending";
+    groups[label].push(`<li><b>${esc(moduleLabel(name))}:</b> ${esc(statusLabel(status))}${detail?.detail ? ` · ${esc(detail.detail)}` : detail?.error ? ` · ${esc(detail.error)}` : ""}</li>`);
+  }
+  return `<ul class="module-summary-list">${Object.entries(groups).filter(([, rows]) => rows.length).map(([label, rows]) => `<li class="module-summary-group"><strong>${label} (${rows.length})</strong><ul>${rows.join("")}</ul></li>`).join("")}</ul>`;
+}
 function moduleLabel(value = "") {
   const names = { subfinder: "Subdomain discovery / Subfinder", dnsx: "DNS records / dnsx", httpx: "HTTP metadata / httpx", http_snapshot: "HTTP snapshot request", katana: "Scoped crawl / Katana", nmap: "TCP services / Nmap", certificate_transparency: "Certificate transparency", dns: "DNS resolution", email_posture: "Email posture / passive DNS", http: "HTTP request" };
   return names[value] || String(value).replace(/[_-]+/g, " ").replace(/\b\w/g, letter => letter.toUpperCase());
@@ -82,6 +123,26 @@ function moduleLabel(value = "") {
 function idSafe(value) { const id = String(value || ""); return /^[a-f0-9]{12}$/.test(id) ? id : ""; }
 function scanTypeLabel(value) { return value === "target" ? "Target scan" : value === "scope" ? "Scope scan" : "Scan type not recorded"; }
 function toast(message) { $("toast").textContent = message; $("toast").style.display = "block"; setTimeout(() => $("toast").style.display = "none", 3200); }
+async function withButtonBusy(button, pendingText, action) {
+  if (button?.dataset.busy === "true") return;
+  if (!button || button.tagName !== "BUTTON") button = lastInvokedButton;
+  const originalText = button?.textContent;
+  if (button) {
+    button.disabled = true;
+    button.dataset.busy = "true";
+    button.setAttribute("aria-busy", "true");
+    button.textContent = pendingText;
+  }
+  try { return await action(); }
+  finally {
+    if (button) {
+      button.disabled = false;
+      delete button.dataset.busy;
+      button.removeAttribute("aria-busy");
+      button.textContent = originalText;
+    }
+  }
+}
 function timeText(value) { const d = new Date(value); return Number.isNaN(d.valueOf()) ? "time unavailable" : d.toLocaleString(); }
 function confirmDelete(message) { return window.confirm(message); }
 function isExpired(scope) {
@@ -91,8 +152,11 @@ function isExpired(scope) {
 }
 
 async function refresh() {
+  const token = ++stateLoadToken;
   const previousId = current?.id;
-  state = await api("/api/state");
+  const nextState = await api("/api/state");
+  if (token !== stateLoadToken) return;
+  state = nextState;
   const nextTarget = state.targets.find(target => target.id === previousId) || state.targets[0] || null;
   if (nextTarget?.id !== previousId) await flushNotes();
   current = nextTarget;
@@ -101,20 +165,70 @@ async function refresh() {
   renderConsole();
 }
 async function load() {
+  const token = ++stateLoadToken;
   try {
-    state = await api("/api/state");
+    const loadedState = await api("/api/state");
+    if (token !== stateLoadToken) return;
+    state = loadedState;
     current = state.targets[0] || null;
     render();
     renderConsole();
     $("readiness").textContent = "WORKSPACE READY";
     $("readinessDot").classList.remove("is-idle", "is-error");
     $("startup").hidden = true;
+    void restoreActiveScan();
   } catch (error) {
+    if (token !== stateLoadToken) return;
     $("readiness").textContent = "API OFFLINE";
     $("readinessDot").classList.add("is-error");
     $("startup").querySelector("p").textContent = `Workspace unavailable: ${error.message}. Start ReconDeck with python app.py.`;
     $("startup").querySelector(".loader-ring").hidden = true;
   }
+}
+async function restoreActiveScan() {
+  if (!current) return;
+  const targetId = current.id;
+  try {
+    const active = await api("/api/scan/active?target_id=" + encodeURIComponent(targetId));
+    if (active.state === "idle") return;
+    if (active.kind === "scan") {
+      scanBusy = true; selectedSessionId = active.session_id || active.id; selectedResultScope = "all";
+      $("scanMessage").textContent = "Reconnected to the active local scan. Restoring its saved event stream.";
+      terminalEvents.set(targetId, active.events || []); updateScopeChoices();
+      let outcome = "";
+      try { outcome = await monitorScanJob(active, targetId); }
+      finally { scanBusy = false; updateScopeChoices(); if (outcome) $("scanMessage").textContent = outcome; }
+      return;
+    }
+    const showReview = job => {
+      if (current?.id !== targetId || !job.result) return;
+      candidateLimit = 100;
+      scanPreparation = { ...job.result, dkim_selectors: [], preparation_id: job.id };
+      renderScanPreparation(); $("scanReviewDialog").showModal();
+      $("scanMessage").textContent = "Preparation restored. Reconfirm authorization, review the exact host list, then approve active checks.";
+      updateScopeChoices();
+    };
+    if (active.state === "awaiting_review") { showReview(active); return; }
+    if (!["queued", "running", "cancelling"].includes(active.state)) return;
+    activeScanJobId = active.id; scanCancelRequested = false;
+    scanBusy = true; updateScopeChoices(); $("scanPreparingDialog").showModal(); updateScopeChoices();
+    const started = Date.now();
+    scanPreparingTimer = setInterval(() => { $("scanPreparingElapsed").textContent = Math.floor((Date.now() - started) / 1000) + "s"; }, 1000);
+    try {
+      let job = active;
+      while (["queued", "running", "cancelling"].includes(job.state)) {
+        $("scanPreparingOperation").textContent = job.operation || "Passive scan preparation is running.";
+        renderTerminal($("scanPreparingEvents"), job.events || [], "Waiting for preparation events.");
+        await new Promise(resolve => setTimeout(resolve, 800));
+        job = await api("/api/scan/prepare/job?id=" + encodeURIComponent(active.id));
+      }
+      if (job.state === "awaiting_review") { $("scanPreparingDialog").close(); showReview(job); }
+      else { $("scanPreparingDialog").close(); toast("Scan preparation " + statusLabel(job.state).toLowerCase() + ": " + (job.error || "No review is available.")); }
+    } finally {
+      if (scanPreparingTimer) clearInterval(scanPreparingTimer); scanPreparingTimer = null;
+      scanBusy = false; activeScanJobId = ""; scanCancelRequested = false; updateScopeChoices();
+    }
+  } catch (error) { toast("Could not restore active scan state: " + error.message); }
 }
 function showView(view) {
   document.querySelectorAll(".view").forEach(node => node.classList.toggle("active", node.id === view));
@@ -128,6 +242,7 @@ function showView(view) {
   if (view === "findings") renderFindings();
   if (view === "reports") renderSelects();
   if (view === "setup") checkSetup();
+  if (view === "workspace") loadWorkspaceSummary();
   window.scrollTo(0, 0);
 }
 const evidenceTabNames = ["overview", "hosts", "web", "email", "events", "findings"];
@@ -184,8 +299,28 @@ function initializeConsoleLayout() {
   });
 }
 initializeConsoleLayout();
+const exclusionLabel = document.createElement("label"); exclusionLabel.className = "check";
+exclusionLabel.innerHTML = '<input id="scopeExcluded" type="checkbox"> Exclude this destination; exclusions override included scopes.';
+const scopeForm = document.querySelector(".scopeform");
+if (scopeForm) {
+  if (!$("scopeExcluded")) document.querySelector(".scopeform .btn")?.before(exclusionLabel);
+  const importPanel = scopeForm.closest(".scope-editor")?.querySelector(".import-panel");
+  $("scopeDialogFields").append(scopeForm);
+  if (importPanel) { importPanel.hidden = true; $("scopeDialogFields").append(importPanel); }
+}
+const wizardScopeNotice = document.querySelector('[data-wizard-step="2"] .notice');
+for (const [id, title, help] of [
+  ["wizardAdditionalScopes", "ADDITIONAL SCOPES (OPTIONAL)", "One value per line. Prefix with hostname:, root_domain:, wildcard: or url: to select a type. Unprefixed hostnames are exact."],
+  ["wizardExclusions", "EXCLUSIONS (OPTIONAL)", "One value per line. Exclusions override matching included and wildcard scopes."]
+]) {
+  const label = document.createElement("label"); label.className = "fieldlabel"; label.htmlFor = id; label.textContent = title;
+  const input = document.createElement("textarea"); input.className = "inputwide"; input.id = id; input.rows = 3; input.placeholder = "api.example.com\n*.legacy.example.com";
+  const detail = document.createElement("small"); detail.className = "section-help"; detail.textContent = help;
+  wizardScopeNotice.before(label, input, detail);
+}
 document.querySelectorAll(".app-nav button").forEach(button => button.onclick = () => showView(button.dataset.view));
 $("consoleTarget").addEventListener("change", async () => {
+  stateLoadToken++;
   await flushNotes();
   current = state.targets.find(target => target.id === $("consoleTarget").value) || null;
   $("dkimSelectors").value = "";
@@ -205,21 +340,34 @@ function render() {
   select.disabled = !state.targets.length;
   if (current && state.targets.some(target => target.id === current.id)) select.value = current.id;
   $("targetCount").textContent = `${state.targets.length} ${state.targets.length === 1 ? "target" : "targets"}`;
-  $("deleteTargetButton").disabled = !current;
-  const cards = state.targets.map(target => `<div class="record-row"><button class="record-open" onclick="openDetail('${idSafe(target.id)}')"><span class="record-title">${esc(target.name)}</span><span class="record-subtitle">${esc(target.domain)} / ${target.recon?.scanned_at ? `Last saved scan ${esc(timeText(target.recon.scanned_at))}` : "No saved scan"}</span></button><span class="state-tag">${esc(statusLabel(target.recon?.status || "not_run"))}</span></div>`).join("") || '<p class="empty-state">No targets. Create a project for a domain you are authorized to assess.</p>';
+  const cards = state.targets.map(target => {
+    const scopes = target.scopes || [], def = scopes.find(scope => scope.id === target.default_scope_id);
+    const auth = def?.authorization_status === "confirmed" ? "Authorization confirmed" : "Authorization required";
+    const history = target.recon_history || [];
+    return `<article class="target-card"><header><div><span class="eyebrow">PROJECT</span><h3>${esc(target.name)}</h3></div><span class="state-tag">${esc(statusLabel(target.recon?.status || "not_run"))}</span></header><div class="target-facts"><div><span>DEFAULT SCOPE</span><code title="${esc(def?.value || "Not set")}">${esc(def?.value || "Not set")}</code></div><div><span>SCOPES</span><b>${scopes.length} configured</b></div><div><span>AUTHORIZATION</span><b>${auth}</b></div><div><span>PROGRAM</span><b>${esc(target.program_ref || (target.program_url ? "URL saved" : "Not provided"))}</b></div><div><span>LAST SCAN</span><b>${esc(target.recon?.scanned_at ? timeText(target.recon.scanned_at) : "No saved scan")}</b></div><div><span>SAVED SESSIONS</span><b>${history.length}</b></div></div><div class="target-card-actions"><button class="btn compact" onclick="openDetail('${idSafe(target.id)}')">Open workspace</button><button class="quiet-button" onclick="editProject('${idSafe(target.id)}')">Edit project</button><button class="quiet-button" onclick="manageProjectScopes('${idSafe(target.id)}')">Manage scopes</button><button class="quiet-button" onclick="viewProjectSessions('${idSafe(target.id)}')">View saved sessions</button><button class="quiet-button" onclick="exportProject('${idSafe(target.id)}')">Export project</button><button class="quiet-button danger-text" onclick="deleteProject('${idSafe(target.id)}')">Delete project</button></div></article>`;
+  }).join("") || '<div class="empty-state target-empty"><h2>Create your first target</h2><p>Start by adding a research project and an initial scope. New projects stay unconfirmed until you review authorization.</p><button class="btn" onclick="openTarget()">+ Create your first target</button></div>';
   $("targetListFull").innerHTML = cards;
   const scanRows = current?.recon_history || [];
-  $("scanHistory").innerHTML = scanRows.length ? [...scanRows].reverse().map(scan => { const scanId = sessionIdFor(scan); return `<div class="record-row"><button class="record-open" onclick="selectSession('${scanId}')" ${scanId ? "" : "disabled"}><span class="record-title">${esc(scanTypeLabel(scan.scan_type))} / ${esc(statusLabel(scan.status || "unknown"))}</span><span class="record-subtitle">${esc(timeText(scan.completed_at || scan.scanned_at))} / ${esc(historyScopes(scan).map(scope => scope.value).join(", ") || "Scope not recorded")}</span></button><button class="quiet-button icon-button danger-text" onclick="removeScan('${scanId}')" aria-label="Delete scan record ${esc(scanId)}" title="Delete scan record" ${scanId ? "" : "disabled"}>${iconSvg("delete")}</button></div>`; }).join("") : '<p class="empty-state">No saved scan records for the selected target.</p>';
+  $("scanHistory").innerHTML = scanRows.length ? [...scanRows].reverse().map(scan => { const scanId = sessionIdFor(scan); return `<div class="record-row scan-record-row"><button class="record-open" onclick="selectSession('${scanId}')" ${scanId ? "" : "disabled"}><span class="record-title">${esc(scanTypeLabel(scan.scan_type))} / ${esc(statusLabel(scan.status || "unknown"))}</span><span class="record-subtitle">Started ${esc(timeText(scan.started_at || scan.scanned_at))} / completed ${esc(timeText(scan.completed_at || scan.scanned_at))}<br>${esc(historyScopes(scan).map(scope => scope.value).join(", ") || "Scope not recorded")}</span></button><details class="module-summary-details"><summary>Module summary</summary>${moduleSummary(scan.modules)}</details><button class="quiet-button danger-text" onclick="removeScan('${scanId}')" aria-label="Delete scan record ${esc(scanId)}" ${scanId ? "" : "disabled"}>Delete session</button></div>`; }).join("") : '<p class="empty-state">No saved scan records for the selected target.</p>';
   $("activityList").innerHTML = (state.activity || []).slice(0, 8).map(item => `<div class="activity-row"><time>${esc(timeText(item.at))}</time><span>${esc(item.text)}</span></div>`).join("") || '<p class="empty-state">No workspace activity recorded.</p>';
   renderSelects();
 }
 async function openDetail(id) {
   await flushNotes();
+  stateLoadToken++;
   current = state.targets.find(target => target.id === id) || null;
   activeSession = null; activeSessionTargetId = ""; sessionLoadToken++; loadingSessionKey = ""; sessionLoadError = ""; sessionLoadErrorCode = ""; failedSessionKey = ""; selectedSessionId = sessionIdFor(current?.recon_history?.at(-1)) || ""; selectedResultScope = "all";
   $("authCheck").checked = false;
   render();
   showView("home");
+}
+async function manageProjectScopes(id) {
+  await openDetail(id); $("scopeControls").open = true;
+  document.querySelector(".scope-quick-actions")?.scrollIntoView({ block: "nearest" });
+}
+async function viewProjectSessions(id) {
+  await openDetail(id);
+  $("sessionSelect").scrollIntoView({ block: "center" }); $("sessionSelect").focus();
 }
 function renderConsole() {
   renderScopeList();
@@ -231,17 +379,44 @@ function renderConsole() {
 function renderScopeList() {
   const scopes = current?.scopes || [];
   $("scopeList").innerHTML = scopes.map(scope => {
+    const excluded = scope.excluded === true;
     const expired = isExpired(scope);
     const confirmed = scope.authorization_status === "confirmed";
     const coverageReview = scope.type === "root_domain" && !(scope.coverage_reviewed === true && scope.coverage === "exact");
-    const canScan = confirmed && !expired && !coverageReview;
+    const canScan = !excluded && confirmed && !expired && !coverageReview;
     const checked = canScan && scope.id === current.default_scope_id;
     const coverageLabel = scope.type === "wildcard" ? "Wildcard subdomains" : scope.type === "url" ? "Exact URL and path" : "Exact host/domain";
-    const stateText = coverageReview ? "Legacy coverage review required" : expired ? "Expired" : statusLabel(scope.authorization_status || "pending");
-    return `<div class="scope-row"><label class="scope-check"><input type="checkbox" class="scan-scope" value="${idSafe(scope.id)}" ${checked ? "checked" : ""} ${canScan ? "" : "disabled"}><span><b>${esc(coverageLabel)}</b><code>${esc(scope.value)}</code><small>${esc(stateText)}${scope.expires_at ? ` / expires ${esc(scope.expires_at)}` : ""}${scope.notes ? ` / ${esc(scope.notes)}` : ""}</small></span></label><div class="scope-actions">${coverageReview ? `<button class="quiet-button" onclick="reviewLegacyScope('${idSafe(scope.id)}')">Review coverage</button>` : ""}${scope.id === current.default_scope_id ? '<span class="state-tag">DEFAULT</span>' : `<button class="quiet-button" onclick="setDefaultScope('${idSafe(scope.id)}')">Make default</button>`}${!confirmed ? `<button class="quiet-button" onclick="confirmScope('${idSafe(scope.id)}')">Confirm</button>` : ""}<button class="quiet-button icon-button" onclick="editScope('${idSafe(scope.id)}')" aria-label="Edit scope ${esc(scope.value)}" title="Edit scope">${iconSvg("edit")}</button><button class="quiet-button icon-button danger-text" onclick="removeScope('${idSafe(scope.id)}')" aria-label="Delete scope ${esc(scope.value)}" title="Delete scope">${iconSvg("delete")}</button></div></div>`;
+    const stateText = excluded ? "Excluded · overrides included scopes" : coverageReview ? "Legacy coverage review required" : expired ? "Expired" : statusLabel(scope.authorization_status || "pending");
+    return `<div class="scope-row ${excluded ? "is-excluded" : ""}"><label class="scope-check"><input type="checkbox" class="scan-scope" value="${idSafe(scope.id)}" ${checked ? "checked" : ""} ${canScan ? "" : "disabled"}><span><b>${excluded ? "Excluded destination" : esc(coverageLabel)}</b><code>${esc(scope.value)}</code><small>${esc(stateText)}${scope.expires_at ? ` / expires ${esc(scope.expires_at)}` : ""}${scope.notes ? ` / ${esc(scope.notes)}` : ""}</small></span></label><div class="scope-actions">${!excluded && coverageReview ? `<button class="quiet-button" onclick="reviewLegacyScope('${idSafe(scope.id)}')">Review coverage</button>` : ""}${!excluded && scope.id === current.default_scope_id ? '<span class="state-tag">DEFAULT</span>' : !excluded ? `<button class="quiet-button" onclick="setDefaultScope('${idSafe(scope.id)}')">Make default</button>` : ""}${!excluded && !confirmed ? `<button class="quiet-button" onclick="confirmScope('${idSafe(scope.id)}')">Confirm</button>` : ""}<button type="button" class="quiet-button icon-button" aria-label="Edit scope ${esc(scope.value)}" title="Edit scope" onclick="editScope('${idSafe(scope.id)}')">${iconSvg("edit")}</button><button type="button" class="quiet-button icon-button danger-text" aria-label="Delete scope ${esc(scope.value)}" title="Delete scope" onclick="removeScope('${idSafe(scope.id)}')">${iconSvg("delete")}</button></div></div>`;
   }).join("") || (current ? '<p class="empty-state">No scope saved for this target.</p>' : '<p class="empty-state">Select a target or <button class="text-button" onclick="showView(\'targets\');openTarget()">add an authorized target</button>.</p>');
   document.querySelectorAll(".scan-scope").forEach(input => input.addEventListener("change", () => { $("authCheck").checked = false; updateScopeChoices(); }));
+  renderScopeManager();
 }
+function renderScopeManager() {
+  const list = $("scopeManagerList"); if (!list) return;
+  const query = ($("scopeManagerSearch")?.value || "").trim().toLowerCase();
+  const scopes = (current?.scopes || []).filter(scope => [scope.value, scope.type, scope.authorization_status,
+    scope.excluded ? "program excluded" : "included", scope.id === current?.default_scope_id ? "default" : ""]
+    .join(" ").toLowerCase().includes(query));
+  list.innerHTML = scopes.map(scope => {
+    const state = scope.excluded ? "Program excluded" : isExpired(scope) ? "Expired" : statusLabel(scope.authorization_status || "pending");
+    return `<article class="scope-manager-row" role="listitem"><div><b>${esc(scope.value)}</b><small>${esc(scope.type)} · ${esc(state)}${scope.id === current?.default_scope_id ? " · default scope" : ""}</small></div><div class="scope-actions">${!scope.excluded && scope.authorization_status !== "confirmed" ? `<button type="button" class="quiet-button" onclick="confirmScope('${idSafe(scope.id)}')">Confirm</button>` : ""}${!scope.excluded && scope.id !== current?.default_scope_id ? `<button type="button" class="quiet-button" onclick="setDefaultScope('${idSafe(scope.id)}')">Make default</button>` : ""}<button type="button" class="quiet-button" onclick="editScope('${idSafe(scope.id)}')">Edit</button><button type="button" class="quiet-button danger-text" onclick="removeScope('${idSafe(scope.id)}')">Delete</button></div></article>`;
+  }).join("") || `<p class="empty-state">${current ? (query ? "No scopes match this filter." : "No scopes configured.") : "Select a project to manage scopes."}</p>`;
+}
+function openScopeManager() {
+  if (!current) return toast("Select a project before managing scopes.");
+  renderScopeManager(); $("scopeManagerDialog").showModal(); $("scopeManagerSearch").focus();
+}
+function openScopeImport() {
+  if (!current) return toast("Select a project before importing program scope.");
+  if ($("scopeManagerDialog").open) $("scopeManagerDialog").close();
+  openScopeDialog("", true);
+  const importer = $("programUrl");
+  const disclosure = importer?.closest("details");
+  if (disclosure) disclosure.open = true;
+  requestAnimationFrame(() => { importer?.scrollIntoView({ block: "center" }); importer?.focus(); });
+}
+$("scopeManagerSearch")?.addEventListener("input", renderScopeManager);
 function updateScopeChoices() {
   const selected = [...document.querySelectorAll(".scan-scope:checked")];
   const valid = selected.filter(input => current?.scopes?.some(scope => scope.id === input.value && scope.authorization_status === "confirmed" && !isExpired(scope) && scopeCoverageReviewed(scope)));
@@ -251,8 +426,21 @@ function updateScopeChoices() {
   $("scanScopeChoices").textContent = defaultOkay ? `Target scan: ${defaultScope.value}. Scope scan: ${valid.length ? valid.map(input => current.scopes.find(scope => scope.id === input.value)?.value).filter(Boolean).join(" / ") : "select scopes above"}.` : "Choose and confirm a current default scope before scanning.";
   const targetScopeCount = current?.scopes?.length || 0;
   $("scopeState").textContent = !current ? "NO TARGET" : !targetScopeCount ? "NO SCOPE" : defaultOkay ? "DEFAULT SCOPE CONFIRMED" : "SCOPE REVIEW REQUIRED";
+  const footerState = scanPreparation ? "Awaiting explicit scan review"
+    : scanBusy ? "Scan preparation or execution in progress"
+    : !current || (!defaultOkay && !valid.length) ? "Authorization required"
+      : !$("authCheck").checked ? "Authorization required for this selection"
+        : "Authorization confirmed for current scan selection";
+  const reminder = document.querySelector(".authorization-reminder");
+  if (reminder) reminder.innerHTML = `<i class="status-dot"></i>${esc(footerState)}`;
   $("targetScanButton").disabled = scanBusy || !!scanPreparation || !current || !defaultOkay || !$("authCheck").checked;
   $("scopeScanButton").disabled = scanBusy || !!scanPreparation || !current || !valid.length || valid.length > 4 || !$("authCheck").checked;
+  $("cancelScanButton").hidden = !scanBusy && !scanPreparation;
+  $("cancelScanButton").disabled = scanCancelRequested;
+  $("cancelScanButton").textContent = scanCancelRequested ? "Cancelling…" : "Cancel operation";
+  $("cancelPreparingButton").hidden = !activeScanJobId || !$("scanPreparingDialog").open;
+  $("cancelPreparingButton").disabled = scanCancelRequested;
+  $("cancelPreparingButton").textContent = scanCancelRequested ? "Cancelling…" : "Cancel operation";
   if (!scanBusy && valid.length > 4) $("scanMessage").textContent = "Select no more than four scopes per scan.";
   else if (!scanBusy && !defaultOkay && !valid.length) $("scanMessage").textContent = "Choose a confirmed default scope for a target scan, or select scopes for a scope scan.";
   else if (!scanBusy && !$("authCheck").checked) $("scanMessage").textContent = "Confirm authorization before starting either scan.";
@@ -439,7 +627,9 @@ function renderSessionOverview(session, stateText = "") {
     Findings: "Findings are reviewed and recorded separately from scanner output.",
     Evidence: "Evidence becomes available after a saved session loads successfully."
   };
-  $("sessionOverview").innerHTML = cards.map(([label, value, detail]) => `<article class="overview-card"><div class="overview-card-head"><span>${esc(label)}</span>${panelInfoButton(label, guidance[label] || "Saved evidence summary for the selected session.")}</div><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join("");
+  const moduleDetails = session && ["partial", "failed", "incomplete"].includes(String(session.status || "").toLowerCase())
+    ? `<details class="module-summary-details overview-module-summary"><summary>Why this session is ${esc(statusLabel(session.status).toLowerCase())}</summary><p class="section-help">Valid evidence remains associated with this saved session. Not-applicable and intentionally skipped modules are separated from failures.</p>${moduleSummary(session.modules)}</details>` : "";
+  $("sessionOverview").innerHTML = cards.map(([label, value, detail]) => `<article class="overview-card"><div class="overview-card-head"><span>${esc(label)}</span>${panelInfoButton(label, guidance[label] || "Saved evidence summary for the selected session.")}</div><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join("") + moduleDetails;
 }
 function panelInfoButton(title, text) { return `<button type="button" class="quiet-button info-button" data-info-title="${esc(title)}" data-info-text="${esc(text)}" aria-label="About ${esc(title)}" title="About ${esc(title)}">${iconSvg("info")}</button>`; }
 document.addEventListener("click", event => {
@@ -509,8 +699,10 @@ function renderEvidence() {
   }
 
   const hosts = Array.isArray(recon.hosts) ? recon.hosts : [];
-  panelState("hostCount", hosts.length ? `${hosts.length} saved hosts` : statusFor(recon, ["subfinder", "certificate_transparency", "dns", "dnsx"], "Not collected"));
-  $("hostTopology").innerHTML = hosts.length ? hosts.map(row => `<div class="evidence-row"><b>${esc(row.host || "Unknown host")}</b><span>${esc((row.ips || []).join(", ") || "IP not collected")}</span><small>${esc(row.source || "Source not recorded")}${row.dns_error ? ` / ${esc(row.dns_error)}` : ""}</small></div>`).join("") : notCollectedEvidence("host discovery and DNS");
+  const inventory = recon.inventory || {};
+  panelState("hostCount", inventory.discovered_candidates != null ? `${inventory.discovered_candidates} discovered / ${hosts.length} displayed` : hosts.length ? `${hosts.length} saved hosts` : statusFor(recon, ["subfinder", "certificate_transparency", "dns", "dnsx"], "Not collected"));
+  const inventorySummary = inventory.discovered_candidates != null ? `<div class="notice">Candidates: ${esc(inventory.discovered_candidates)} discovered; ${esc(inventory.displayed_candidates ?? hosts.length)} displayed (limit ${esc(inventory.display_limit ?? hosts.length)}); ${esc(inventory.authorized_hosts ?? 0)} authorized; ${esc(inventory.dns_resolved_hosts ?? 0)} DNS-resolved; ${esc(inventory.hosts_evaluated ?? 0)} evaluated. Program excluded: ${esc(inventory.program_excluded ?? 0)}; explicit exclusions: ${esc(inventory.explicitly_excluded ?? 0)}; outside selected scope: ${esc(inventory.outside_selected_scope ?? 0)}; unverified: ${esc(inventory.unverified_candidates ?? 0)}.${inventory.not_displayed_candidates ? ` ${esc(inventory.not_displayed_candidates)} candidate records are retained in the saved inventory but outside this host table.` : ""}</div>` : "";
+  $("hostTopology").innerHTML = inventorySummary + (hosts.length ? hosts.map(row => `<div class="evidence-row"><b>${esc(row.host || "Unknown host")}</b><span>${esc((row.ips || []).join(", ") || "IP not collected")}</span><small>${esc(row.source || "Source not recorded")}${row.authorization_classification ? ` / ${esc(statusLabel(row.authorization_classification))}` : ""}${row.dns_error ? ` / ${esc(row.dns_error)}` : ""}</small></div>`).join("") : notCollectedEvidence("host discovery and DNS"));
 
   const dnsRecords = Array.isArray(recon.dns_records) ? recon.dns_records : [];
   const dnsIps = recon.dns?.ips || [];
@@ -795,28 +987,122 @@ document.addEventListener("keydown", event => {
   });
 });
 
-function openTarget() { modalReturnFocus = document.activeElement; $("targetModal").style.display = "grid"; $("newName").focus(); }
+let targetWizardStep = 1;
+function openTarget() {
+  modalReturnFocus = document.activeElement;
+  targetWizardStep = 1;
+  for (const id of ["wizardName", "wizardDescriptionInput", "wizardProgramUrl", "wizardProgramRef", "wizardAuthorizationNotes", "wizardScopeValue", "wizardAdditionalScopes", "wizardExclusions"]) $(id).value = "";
+  $("wizardScopeType").value = "root_domain"; $("wizardReviewConfirm").checked = false;
+  ["wizardNameError", "wizardScopeError", "wizardReviewError"].forEach(id => $(id).textContent = "");
+  renderTargetWizard(); $("targetWizard").style.display = "grid"; $("wizardName").focus();
+}
+function closeTargetWizard() { $("targetWizard").style.display = "none"; if (modalReturnFocus?.focus) modalReturnFocus.focus(); }
+function validateTargetWizardStep(step) {
+  if (step === 1) {
+    const name = $("wizardName").value.trim(), programUrl = $("wizardProgramUrl").value.trim();
+    $("wizardNameError").textContent = name ? "" : "Enter a project name.";
+    if (programUrl) { try { const parsed = new URL(programUrl); if (!["https:", "http:"].includes(parsed.protocol)) throw Error(); } catch { toast("Enter a valid public HTTP or HTTPS program URL."); return false; } }
+    return !!name && (!programUrl || /^https?:\/\//i.test(programUrl));
+  }
+  if (step === 2) {
+    const value = $("wizardScopeValue").value.trim();
+    const pattern = $("wizardScopeType").value === "url" ? /^https?:\/\//i.test(value) : !!value && !/\s/.test(value);
+    $("wizardScopeError").textContent = pattern ? "" : "Enter a valid scope value for the selected type.";
+    try { wizardScopeRows("wizardAdditionalScopes", false); wizardScopeRows("wizardExclusions", true); }
+    catch (error) { $("wizardScopeError").textContent = error.message; return false; }
+    return pattern;
+  }
+  return true;
+}
+function wizardScopeRows(id, excluded) {
+  return $(id).value.split(/\r?\n/).map(value => value.trim()).filter(Boolean).map(line => {
+    const typed = line.match(/^(root_domain|hostname|wildcard|url)\s*:\s*(.+)$/i);
+    const value = (typed?.[2] || line).trim();
+    const type = typed ? typed[1].toLowerCase() : /^https?:\/\//i.test(value) ? "url" : value.startsWith("*.") ? "wildcard" : "hostname";
+    return { type, value, excluded };
+  });
+}
+function renderTargetWizard() {
+  document.querySelectorAll("[data-wizard-step]").forEach(node => node.hidden = Number(node.dataset.wizardStep) !== targetWizardStep);
+  $("wizardStepLabel").textContent = `STEP ${targetWizardStep} OF 3`;
+  $("wizardTitle").textContent = ["Project information", "Scope configuration", "Review and confirm"][targetWizardStep - 1];
+  $("wizardBack").hidden = targetWizardStep === 1; $("wizardNext").hidden = targetWizardStep === 3; $("wizardSave").hidden = targetWizardStep !== 3;
+  if (targetWizardStep === 3) {
+    const scopeValue = $("wizardScopeValue").value.trim();
+    const additions = wizardScopeRows("wizardAdditionalScopes", false), exclusions = wizardScopeRows("wizardExclusions", true);
+    $("wizardReview").innerHTML = `<dl><dt>Project</dt><dd>${esc($("wizardName").value.trim())}</dd><dt>Description</dt><dd>${esc($("wizardDescriptionInput").value.trim() || "Not provided")}</dd><dt>Initial scope</dt><dd>${esc(scopeValue)} · ${esc($("wizardScopeType").selectedOptions[0].textContent)}</dd><dt>Additional scopes</dt><dd>${additions.length ? additions.map(item => esc(`${item.type}: ${item.value}`)).join("<br>") : "None"}</dd><dt>Exclusions</dt><dd>${exclusions.length ? exclusions.map(item => esc(`${item.type}: ${item.value}`)).join("<br>") : "None"}</dd><dt>Program</dt><dd>${esc($("wizardProgramUrl").value.trim() || "Not provided")}</dd><dt>Reference</dt><dd>${esc($("wizardProgramRef").value.trim() || "Not provided")}</dd><dt>Authorization</dt><dd>Not confirmed · requires separate review</dd></dl>`;
+  }
+}
+function stepTargetWizard(direction) {
+  if (direction > 0 && !validateTargetWizardStep(targetWizardStep)) return;
+  targetWizardStep = Math.max(1, Math.min(3, targetWizardStep + direction)); renderTargetWizard();
+}
+const targetWizardDialog = document.querySelector("#targetWizard [role=dialog]");
+targetWizardDialog.addEventListener("keydown", event => {
+  if (event.key === "Escape") { event.preventDefault(); closeTargetWizard(); return; }
+  if (event.key !== "Tab") return;
+  const focusable = [...targetWizardDialog.querySelectorAll("button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href]")].filter(node => !node.closest("[hidden]"));
+  if (!focusable.length) return;
+  if (event.shiftKey && document.activeElement === focusable[0]) { event.preventDefault(); focusable.at(-1).focus(); }
+  else if (!event.shiftKey && document.activeElement === focusable.at(-1)) { event.preventDefault(); focusable[0].focus(); }
+});
 function closeModal(id) { $(id).style.display = "none"; if (modalReturnFocus?.focus) modalReturnFocus.focus(); }
 async function addTarget() {
-  const name = $("newName").value.trim(), domain = $("newDomain").value.trim();
-  if (!name || !domain || !$("newAuth").checked) return toast("Enter a project, root domain, and confirm authorization.");
+  if (targetCreateBusy || targetWizardStep !== 3 || !validateTargetWizardStep(1) || !validateTargetWizardStep(2)) return;
+  if (!$("wizardReviewConfirm").checked) { $("wizardReviewError").textContent = "Review and confirm the project details to continue."; return; }
+  const values = { name: $("wizardName").value.trim(), description: $("wizardDescriptionInput").value.trim(),
+    program_url: $("wizardProgramUrl").value.trim(), program_ref: $("wizardProgramRef").value.trim(),
+    authorization_notes: $("wizardAuthorizationNotes").value.trim(), scope_type: $("wizardScopeType").value,
+    scope_value: $("wizardScopeValue").value.trim(),
+    additional_scopes: [...wizardScopeRows("wizardAdditionalScopes", false), ...wizardScopeRows("wizardExclusions", true)] };
+  targetCreateBusy = true; $("wizardSave").disabled = true; $("wizardSave").textContent = "Creating…";
   try {
     await flushNotes();
-    const data = await api("/api/targets", { name, domain, authorized: true });
-    closeModal("targetModal"); $("newName").value = ""; $("newDomain").value = ""; $("newAuth").checked = false;
-    await refresh(); current = state.targets.find(target => target.id === data.target.id) || current; render(); renderConsole(); showView("home"); toast("Target project created.");
-  } catch (error) { toast(error.message); }
+    const data = await api("/api/targets", values);
+    await refresh(); current = state.targets.find(target => target.id === data.target.id) || current; render(); renderConsole(); showView("home");
+    closeTargetWizard(); toast("Project created. Review and confirm its scope before scanning.");
+  } catch (error) { toast(`Project was not created: ${error.message}`); }
+  finally { targetCreateBusy = false; $("wizardSave").disabled = false; $("wizardSave").textContent = "Create project"; }
+}
+function openScopeDialog(scopeId = "", showImporter = false) {
+  if (!current) return toast("Select a project before managing scopes.");
+  editingScopeId = scopeId;
+  const scope = current.scopes?.find(item => item.id === scopeId);
+  $("scopeDialogTitle").textContent = scope ? "Edit scope" : "Add scope";
+  $("scopeDialogHelp").textContent = scope ? "Changing the boundary will invalidate its existing authorization until reconfirmed." : "New inclusions remain pending until you explicitly confirm authorization. Exclusions are always applied before inclusion matching.";
+  $("scopeType").value = scope?.type || "root_domain"; $("scopeValue").value = scope?.value || "";
+  $("scopeNotes").value = scope?.notes || ""; $("scopeProgramRef").value = scope?.program_ref || "";
+  $("scopeExpiry").value = scope?.expires_at || ""; $("scopeAuth").checked = false;
+  $("scopeExcluded").checked = scope?.excluded === true;
+  const save = document.querySelector("#scopeDialog .scopeform .btn");
+  save.textContent = scope ? "Save changes" : "Save scope";
+  const importer = document.querySelector("#scopeDialog .import-panel");
+  if (importer) importer.hidden = !showImporter;
+  $("scopeDialog").showModal(); $("scopeValue").focus();
 }
 async function addScope() {
   if (!current) return toast("Select a target first.");
   const type = $("scopeType").value, value = $("scopeValue").value.trim();
   if (!value) return toast("Enter a scope value.");
-  if ($("scopeAuth").checked && !confirmDelete(`Confirm written authorization for ${type === "wildcard" ? "every matching subdomain under this explicit wildcard" : "this exact boundary"}. Imported candidates still require policy review.`)) return;
-  try {
-    await api(`/api/targets/${current.id}/scopes`, { type, value, notes: $("scopeNotes").value.trim(), program_ref: $("scopeProgramRef").value.trim(), expires_at: $("scopeExpiry").value, authorized: $("scopeAuth").checked });
-    $("scopeValue").value = ""; $("scopeNotes").value = ""; $("scopeProgramRef").value = ""; $("scopeExpiry").value = ""; $("scopeAuth").checked = false;
-    await refresh(); toast("Scope saved. Review its authorization state before scanning.");
-  } catch (error) { toast(error.message); }
+  const excluded = $("scopeExcluded")?.checked === true;
+  const existing = current.scopes?.find(item => item.id === editingScopeId);
+  const boundaryChanged = !!existing && (type !== existing.type || value !== existing.value);
+  const authorizeEditedBoundary = boundaryChanged && $("scopeAuth").checked;
+  if (!existing && !excluded && $("scopeAuth").checked && !confirmDelete(`Confirm written authorization for ${type === "wildcard" ? "every matching subdomain under this explicit wildcard" : "this exact boundary"}. Imported candidates still require policy review.`)) return;
+  if (boundaryChanged && $("scopeAuth").checked && !confirmDelete("Confirm authorization for this edited boundary. Without confirmation its status will return to pending.")) return;
+  const saveButton = document.querySelector("#scopeDialog .scopeform .btn");
+  await withButtonBusy(saveButton, existing ? "Saving changes…" : "Saving scope…", async () => {
+    try {
+      if (existing) {
+        await api(`/api/scopes/${existing.id}/edit`, { type, value, notes: $("scopeNotes").value.trim(), program_ref: $("scopeProgramRef").value.trim(), expires_at: $("scopeExpiry").value, authorized: authorizeEditedBoundary });
+      } else {
+        await api(`/api/targets/${current.id}/scopes`, { type, value, notes: $("scopeNotes").value.trim(), program_ref: $("scopeProgramRef").value.trim(), expires_at: $("scopeExpiry").value, authorized: $("scopeAuth").checked, excluded });
+      }
+      $("scopeValue").value = ""; $("scopeNotes").value = ""; $("scopeProgramRef").value = ""; $("scopeExpiry").value = ""; $("scopeAuth").checked = false; $("scopeExcluded").checked = false;
+      $("scopeDialog").close(); editingScopeId = "";
+      await refresh(); toast(existing ? (boundaryChanged && !authorizeEditedBoundary ? "Scope updated and requires authorization review." : "Scope updated.") : excluded ? "Exclusion saved. It takes precedence over included and wildcard scopes." : "Scope saved. Review its authorization state before scanning.");
+    } catch (error) { toast(`Scope was not saved: ${error.message}`); }
+  });
 }
 async function reviewLegacyScope(id) {
   const scope = current?.scopes?.find(item => item.id === id);
@@ -830,28 +1116,28 @@ async function reviewLegacyScope(id) {
   catch (error) { toast(error.message); }
 }
 async function confirmScope(id) {
+  const button = document.activeElement;
   if (!confirmDelete("Confirm this exact scope is authorized and that any program eligibility was reviewed?")) return;
-  try { await api(`/api/scopes/${id}/confirm`, { authorized: true }); await refresh(); toast("Scope marked as confirmed."); }
-  catch (error) { toast(error.message); }
+  await withButtonBusy(button, "Confirming…", async () => {
+    try { await api(`/api/scopes/${id}/confirm`, { authorized: true }); await refresh(); toast("Scope marked as confirmed."); }
+    catch (error) { toast(error.message); }
+  });
 }
 async function setDefaultScope(id) {
+  const button = document.activeElement;
   if (!current) return;
-  try { await api(`/api/targets/${current.id}/default-scope`, { scope_id: id }); await refresh(); toast("Default scan scope updated."); }
-  catch (error) { toast(error.message); }
+  await withButtonBusy(button, "Updating default…", async () => {
+    try { await api(`/api/targets/${current.id}/default-scope`, { scope_id: id }); await refresh(); toast("Default scan scope updated."); }
+    catch (error) { toast(error.message); }
+  });
 }
 async function editScope(id) {
-  const scope = current?.scopes?.find(item => item.id === id);
-  if (!scope) return;
-  const value = window.prompt("Scope value", scope.value); if (value === null) return;
-  const notesValue = window.prompt("Authorization notes", scope.notes || ""); if (notesValue === null) return;
-  const expiry = window.prompt("Optional expiry (YYYY-MM-DD)", scope.expires_at || ""); if (expiry === null) return;
-  const programRef = window.prompt("Optional program reference", scope.program_ref || ""); if (programRef === null) return;
-  const changed = value.trim() !== scope.value;
-  const authorized = changed && confirmDelete("This changes the authorized boundary. Confirm you have explicit authorization for the edited scope?");
-  try { await api(`/api/scopes/${id}/edit`, { value: value.trim(), type: scope.type, notes: notesValue, expires_at: expiry.trim(), program_ref: programRef.trim(), authorized }); await refresh(); toast(changed && !authorized ? "Scope edited and marked as needing authorization." : "Scope updated."); }
-  catch (error) { toast(error.message); }
+  if (!current?.scopes?.some(item => item.id === id)) return;
+  if ($("scopeManagerDialog")?.open) $("scopeManagerDialog").close();
+  openScopeDialog(id);
 }
 async function removeScope(id) {
+  const button = document.activeElement;
   const scope = current?.scopes?.find(item => item.id === id);
   if (!scope) return;
   const isDefault = scope.id === current.default_scope_id;
@@ -861,8 +1147,10 @@ async function removeScope(id) {
     references ? `${references === 1 ? "One saved scan references" : `${references} saved scans reference`} this scope; their saved scope snapshots and evidence will remain.` : "No saved scan records reference this scope."
   ].join(" ");
   if (!confirmDelete(`Delete scope ${scope.value}? ${effects} This removes it only from the current authorized scope list.`)) return;
-  try { await api(`/api/scopes/${id}/delete`, { confirm: true }); await refresh(); toast("Scope removed."); }
-  catch (error) { toast(error.message); }
+  await withButtonBusy(button, "Removing…", async () => {
+    try { await api(`/api/scopes/${id}/delete`, { confirm: true }); await refresh(); toast("Scope removed."); }
+    catch (error) { toast(error.message); }
+  });
 }
 async function removeTarget() {
   if (!current || !confirmDelete(`Delete ${current.name} and its local target data?`)) return;
@@ -870,9 +1158,12 @@ async function removeTarget() {
   catch (error) { toast(error.message); }
 }
 async function removeScan(id) {
+  const button = document.activeElement;
   if (!current || !confirmDelete(`Delete saved scan record ${id}?`)) return;
-  try { await api("/api/delete/scan", { target_id: current.id, scan_id: id, confirm: true }); await refresh(); toast("Saved scan record deleted."); }
-  catch (error) { toast(error.message); }
+  await withButtonBusy(button, "Deleting session…", async () => {
+    try { await api("/api/delete/scan", { target_id: current.id, scan_id: id, confirm: true }); await refresh(); toast("Saved scan record deleted."); }
+    catch (error) { toast(`Saved scan was not deleted: ${error.message}`); }
+  });
 }
 async function importProgram() {
   if (importBusy || !current) return;
@@ -896,10 +1187,13 @@ async function confirmImportedCandidates() {
   if (!chosen.length) return toast("Select a candidate after reviewing it against the original policy.");
   if (!confirmDelete(`Add ${chosen.length} reviewed candidates as confirmed scopes? No scan will start automatically.`)) return;
   const program = current?.program_imports?.at(-1);
-  try {
-    for (const value of chosen) await api(`/api/targets/${current.id}/scopes`, { type: "hostname", value, notes: `Reviewed imported candidate from ${program?.program_url || "public program page"}`, program_ref: program?.program_url || "", authorized: true });
-    await refresh(); toast(`${chosen.length} reviewed scopes saved. No scan was started.`);
-  } catch (error) { await refresh(); toast(`Some candidates may have been saved before the error: ${error.message}`); }
+  const button = document.querySelector("#importResult button.btn");
+  await withButtonBusy(button, "Adding reviewed scopes…", async () => {
+    try {
+      for (const value of chosen) await api(`/api/targets/${current.id}/scopes`, { type: "hostname", value, notes: `Reviewed imported candidate from ${program?.program_url || "public program page"}`, program_ref: program?.program_url || "", authorized: true });
+      await refresh(); toast(`${chosen.length} reviewed scopes saved. No scan was started.`);
+    } catch (error) { await refresh(); toast(`Some candidates may have been saved before the error: ${error.message}`); }
+  });
 }
 
 async function startScan(scanType = "scope") {
@@ -910,42 +1204,126 @@ async function startScan(scanType = "scope") {
   if (scanType === "target" && !current.scopes?.some(scope => scope.id === current.default_scope_id && scope.authorization_status === "confirmed" && !isExpired(scope))) { $("scanMessage").textContent = "Set a confirmed, current default scope before the target scan."; return; }
   if (!$("authCheck").checked) { $("scanMessage").textContent = "Confirm authorization for this scan before starting."; return; }
   const targetId = current.id;
-  scanBusy = true; updateScopeChoices(); $("scanMessage").textContent = "Finding passive candidates and preparing an exact host allowlist. No DNS resolution or active probes run in this step.";
+  scanBusy = true; updateScopeChoices(); $("scanMessage").textContent = "Preparing the reviewed scan selection.";
   $("eventLogState").textContent = "PREPARING AUTHORIZED HOSTS";
-  let scanOutcome = "";
+  const started = Date.now();
+  $("scanPreparingOperation").textContent = "Queueing passive candidate discovery…";
+  $("scanPreparingEvents").textContent = "Waiting for preparation job events.";
+  $("scanPreparingDialog").showModal();
+  scanPreparingTimer = setInterval(() => { $("scanPreparingElapsed").textContent = `${Math.floor((Date.now() - started) / 1000)}s`; }, 1000);
   try {
     const dkimSelectors = $("dkimSelectors").value.split(/[\s,]+/).filter(Boolean);
     if (dkimSelectors.length > 10) throw Error("Enter no more than 10 DKIM selectors.");
-    const preparation = await api("/api/scan/prepare", { target_id: targetId, scan_type: scanType, scope_ids: scanType === "scope" ? scopeIds : [], authorized: true });
+    const queued = await api("/api/scan/prepare", { target_id: targetId, scan_type: scanType, scope_ids: scanType === "scope" ? scopeIds : [], authorized: true });
+    activeScanJobId = queued.id; scanCancelRequested = false; updateScopeChoices();
+    let job;
+    const timeoutAt = Date.now() + 12 * 60 * 1000;
+    while (Date.now() < timeoutAt) {
+      await new Promise(resolve => setTimeout(resolve, 800));
+      job = await api(`/api/scan/prepare/job?id=${encodeURIComponent(queued.id)}`);
+      $("scanPreparingOperation").textContent = job.operation || (job.state === "running" ? "Passive discovery and allowlist review are running." : "Queued for passive discovery.");
+      renderTerminal($("scanPreparingEvents"), job.events || [], "Waiting for preparation events from the local job.");
+      if (job.state === "awaiting_review") break;
+      if (["failed", "cancelled", "missing"].includes(job.state)) throw Error(job.error || `Preparation ${statusLabel(job.state).toLowerCase()}.`);
+    }
+    if (!job || job.state !== "awaiting_review") throw Error("Preparation timed out. No active scan was started; retry when the local tools respond.");
+    const preparation = job.result;
     if (current?.id !== targetId) throw Error("The selected target changed during preparation. Prepare again.");
-    scanPreparation = { ...preparation, dkim_selectors: dkimSelectors };
+    candidateLimit = 100;
+    scanPreparation = { ...preparation, dkim_selectors: dkimSelectors, preparation_id: queued.id };
+    clearInterval(scanPreparingTimer); scanPreparingTimer = null; $("scanPreparingDialog").close();
     renderScanPreparation();
     $("scanReviewDialog").showModal();
     $("scanMessage").textContent = preparation.blocked_reason || "Review the exact host list and active request counts before continuing.";
     return;
-  } catch (error) { $("scanMessage").textContent = `Preparation failed: ${error.message}`; toast(error.message); }
-  finally { scanBusy = false; updateScopeChoices(); }
+  } catch (error) { if (scanPreparingTimer) clearInterval(scanPreparingTimer); scanPreparingTimer = null; if ($("scanPreparingDialog").open) $("scanPreparingDialog").close(); $("scanMessage").textContent = `Preparation failed: ${error.message}`; toast(error.message); }
+  finally { scanBusy = false; if (!scanPreparation) activeScanJobId = ""; scanCancelRequested = false; updateScopeChoices(); }
 }
 
 function renderScanPreparation() {
   const prep = scanPreparation;
   if (!prep) return;
   const counts = prep.counts || {};
-  $("scanPreparationSummary").innerHTML = `<div class="scan-counts"><article><b>${esc(counts.discovered ?? 0)}</b><span>Discovered candidates<br><small>passive, unverified</small></span></article><article><b>${esc(counts.authorized ?? 0)}</b><span>Authorized discovered candidates</span></article><article><b>${esc(counts.excluded ?? 0)}</b><span>Excluded candidates<br><small>outside selected scopes</small></span></article><article><b>${esc(counts.active_hosts ?? 0)}</b><span>Exact hosts for active checks</span></article></div><h3>Planned active requests</h3><dl class="active-request-counts">${Object.entries(prep.active_requests || {}).map(([label, count]) => `<div><dt>${esc(label)}</dt><dd>${esc(count)}</dd></div>`).join("") || "<div><dt>Active requests</dt><dd>None</dd></div>"}</dl>${prep.blocked_reason ? `<p class="notice error-state">${esc(prep.blocked_reason)}</p>` : ""}`;
+  const candidates = prep.discovered_hosts || prep.excluded_candidates || [];
+  const authorized = prep.authorized_hosts || [];
+  $("scanPreparationSummary").innerHTML = `<h3>Selected scopes</h3><ul class="prepared-host-list">${(prep.scopes || []).map(scope => `<li><code>${esc(scope.value)}</code> · ${esc(scope.type)}${scope.id === current?.default_scope_id ? " · default" : ""}</li>`).join("") || "<li>No scope snapshot was returned.</li>"}</ul><div class="scan-counts"><article><b>${esc(counts.discovered ?? candidates.length)}</b><span>Total discovered candidates</span></article><article><b>${esc(counts.authorized ?? 0)}</b><span>Authorized discovered candidates</span></article><article><b>${esc(counts.program_excluded ?? 0)}</b><span>Program excluded</span></article><article><b>${esc(counts.explicitly_excluded ?? 0)}</b><span>Explicitly excluded</span></article><article><b>${esc(counts.outside_selected_scope ?? counts.excluded ?? 0)}</b><span>Outside selected scope</span></article><article><b>${esc(counts.unverified ?? 0)}</b><span>Unverified imported candidates</span></article><article><b>${esc(counts.active_hosts ?? 0)}</b><span>Exact hosts for active checks</span></article></div><h3>Planned active requests and modules</h3><dl class="active-request-counts">${Object.entries(prep.active_requests || {}).map(([label, count]) => `<div><dt>${esc(label)}</dt><dd>${esc(count)}</dd></div>`).join("") || "<div><dt>Active requests</dt><dd>None</dd></div>"}</dl>${prep.blocked_reason ? `<p class="notice error-state">${esc(prep.blocked_reason)}</p>` : ""}`;
+  $("scanAuthorizedHosts").innerHTML = authorized.length ? authorized.map(host => `<li><code>${esc(host)}</code></li>`).join("") : '<li class="empty-state">No confirmed host is authorized for active checks.</li>';
+  const query = ($("preparedCandidateSearch").value || "").trim().toLowerCase();
+  const filtered = candidates.filter(host => String(host).toLowerCase().includes(query));
+  const visible = filtered.slice(0, candidateLimit);
+  $("candidateInventoryCount").textContent = `Showing ${visible.length} of ${filtered.length} matching candidates (${candidates.length} discovered total). Full inventory remains in the saved scan evidence.`;
+  $("scanExcludedHosts").innerHTML = visible.map(host => `<li><code>${esc(host)}</code> · ${esc(statusLabel(prep.candidate_states?.[host] || (authorized.includes(host) ? "AUTHORIZED" : "OUTSIDE_SELECTED_SCOPE")))}</li>`).join("") || '<li class="empty-state">No candidates match this filter.</li>';
+  $("candidateInventoryMore").hidden = visible.length >= filtered.length;
+  $("confirmActiveHosts").checked = false;
+  $("confirmActiveHosts").disabled = !authorized.length;
+  $("confirmPreparedScanButton").disabled = true;
+  return;
+  $("scanPreparationSummary").innerHTML = `<h3>Selected scopes</h3><ul class="prepared-host-list">${(prep.scopes || []).map(scope => `<li><code>${esc(scope.value)}</code> · ${esc(scope.type)}${scope.id === current?.default_scope_id ? " · default" : ""}</li>`).join("") || "<li>No scope snapshot was returned.</li>"}</ul><div class="scan-counts"><article><b>${esc(counts.discovered ?? 0)}</b><span>Discovered candidates<br><small>passive, unverified</small></span></article><article><b>${esc(counts.authorized ?? 0)}</b><span>Authorized discovered candidates</span></article><article><b>${esc(counts.excluded ?? 0)}</b><span>Excluded candidates<br><small>outside selected scopes</small></span></article><article><b>${esc(counts.active_hosts ?? 0)}</b><span>Exact hosts for active checks</span></article></div><h3>Planned active requests and modules</h3><dl class="active-request-counts">${Object.entries(prep.active_requests || {}).map(([label, count]) => `<div><dt>${esc(label)}</dt><dd>${esc(count)}</dd></div>`).join("") || "<div><dt>Active requests</dt><dd>None</dd></div>"}</dl>${prep.blocked_reason ? `<p class="notice error-state">${esc(prep.blocked_reason)}</p>` : ""}`;
   $("scanAuthorizedHosts").innerHTML = prep.authorized_hosts?.length ? prep.authorized_hosts.map(host => `<li><code>${esc(host)}</code></li>`).join("") : '<li class="empty-state">No confirmed host is authorized for active checks.</li>';
   $("scanExcludedHosts").innerHTML = prep.excluded_candidates?.length ? prep.excluded_candidates.map(host => `<li><code>${esc(host)}</code></li>`).join("") : '<li class="empty-state">No discovered candidates were excluded.</li>';
   $("confirmActiveHosts").checked = false;
   $("confirmActiveHosts").disabled = !prep.authorized_hosts?.length;
   $("confirmPreparedScanButton").disabled = true;
 }
+function showMoreScanCandidates() { candidateLimit += 100; renderScanPreparation(); }
+$("preparedCandidateSearch")?.addEventListener("input", () => { candidateLimit = 100; renderScanPreparation(); });
 function cancelScanPreparation() {
+  const preparationId = scanPreparation?.preparation_id;
+  if (preparationId) api("/api/scan/cancel", { id: preparationId }).catch(error => toast(`Could not cancel preparation: ${error.message}`));
   scanPreparation = null;
+  activeScanJobId = "";
   $("scanReviewDialog").close();
   $("scanMessage").textContent = "Prepared host list discarded. No active requests were sent.";
   updateScopeChoices();
 }
+async function cancelActiveScan() {
+  if (!activeScanJobId || scanCancelRequested) return;
+  scanCancelRequested = true; updateScopeChoices();
+  try {
+    const result = await api("/api/scan/cancel", { id: activeScanJobId });
+    $("scanMessage").textContent = result.state === "cancelling" ? "Cancellation requested. Waiting for the current operation to stop." : "Operation stopped before active checks.";
+    if (result.state === "cancelled") {
+      if ($("scanReviewDialog").open) { scanPreparation = null; $("scanReviewDialog").close(); }
+      activeScanJobId = ""; scanBusy = false; scanCancelRequested = false; updateScopeChoices();
+    }
+  } catch (error) { scanCancelRequested = false; updateScopeChoices(); toast(`Cancellation failed: ${error.message}`); }
+}
+async function monitorScanJob(job, targetId) {
+  const scanType = job.scan_type || "scope", sessionId = job.session_id || job.id;
+  activeScanJobId = job.id; scanCancelRequested = false; updateScopeChoices();
+  if (current?.id === targetId) {
+    selectedSessionId = sessionId; selectedResultScope = "all"; activeSession = null; activeSessionTargetId = targetId;
+    const runningOption = document.createElement("option"); runningOption.value = sessionId; runningOption.textContent = `${scanTypeLabel(scanType)} · running`;
+    $("sessionSelect").append(runningOption); $("sessionSelect").value = sessionId;
+  }
+  let outcome = "";
+  while (true) {
+    await new Promise(resolve => setTimeout(resolve, 900));
+    const currentJob = await api(`/api/scan/job?id=${encodeURIComponent(job.id)}`);
+    const latest = currentJob.events || [];
+    terminalEvents.set(targetId, latest);
+    if (current?.id === targetId && selectedSessionId === sessionId) {
+      activeSession = { session_id: sessionId, scan_type: scanType, started_at: job.started_at,
+        selected_scope_snapshots: job.selected_scope_snapshots || [], events: latest, status: currentJob.state };
+      renderEvidence();
+    }
+    if (!["queued", "running", "cancelling"].includes(currentJob.state)) {
+      outcome = currentJob.state === "completed" ? `Saved scan: ${statusLabel(currentJob.result?.status)} coverage.` : `${statusLabel(currentJob.state)}: ${currentJob.error || "No scan result was saved."}`;
+      break;
+    }
+    $("scanMessage").textContent = currentJob.state === "cancelling" || scanCancelRequested
+      ? "Cancellation requested. Waiting for the current operation to stop."
+      : "Scan running. Showing live events from the local job; no progress estimate is used.";
+  }
+  activeScanJobId = ""; scanCancelRequested = false;
+  await refresh();
+  if (current?.id === targetId && selectedSessionId) await loadSelectedSession();
+  $("scanMessage").textContent = outcome;
+  return outcome;
+}
 async function confirmPreparedScan() {
   if (scanBusy || !scanPreparation || !$("confirmActiveHosts").checked) return;
+  if (!$("authCheck").checked) return toast("Confirm authorization for this scan selection before starting active checks.");
   const prep = scanPreparation;
   const targetId = current?.id;
   if (!targetId || prep.target_id !== targetId) return toast("The selected target changed. Prepare the scan again.");
@@ -959,6 +1337,7 @@ async function confirmPreparedScan() {
     const job = await api("/api/scan", { target_id: targetId, scan_type: prep.scan_type, scope_ids: prep.scopes.map(scope => scope.id),
       dkim_selectors: prep.dkim_selectors, authorized: true, confirm_active_hosts: true,
       preparation_id: prep.preparation_id, active_hosts: prep.authorized_hosts });
+    activeScanJobId = job.id; scanCancelRequested = false; updateScopeChoices();
     scanPreparation = null;
     const scanType = prep.scan_type;
     selectedSessionId = job.session_id || job.id; selectedResultScope = "all"; activeSession = null;
@@ -974,27 +1353,32 @@ async function confirmPreparedScan() {
         activeSession = { session_id: job.session_id || job.id, scan_type: scanType, started_at: job.started_at, selected_scope_snapshots: job.selected_scope_snapshots || [], events: latest, status: currentJob.state };
         renderEvidence();
       }
-      if (!["queued", "running"].includes(currentJob.state)) {
+      if (!["queued", "running", "cancelling"].includes(currentJob.state)) {
         scanOutcome = currentJob.state === "completed" ? `Saved scan: ${statusLabel(currentJob.result.status)} coverage.` : `${statusLabel(currentJob.state)}: ${currentJob.error || "No scan result was saved."}`;
         $("scanMessage").textContent = scanOutcome;
         break;
       }
-      $("scanMessage").textContent = "Scan running. Showing events received from the local job; no progress estimate is used.";
+      $("scanMessage").textContent = currentJob.state === "cancelling" || scanCancelRequested
+        ? "Cancellation requested. Waiting for the current operation to stop."
+        : "Scan running. Showing events received from the local job; no progress estimate is used.";
     }
     await refresh();
     if (selectedSessionId) await loadSelectedSession();
     if (scanOutcome) $("scanMessage").textContent = scanOutcome;
   } catch (error) { scanPreparation = null; $("scanMessage").textContent = `Scan failed: ${error.message}`; toast(error.message); }
-  finally { scanBusy = false; updateScopeChoices(); if (scanOutcome) $("scanMessage").textContent = scanOutcome; }
+  finally { scanBusy = false; activeScanJobId = ""; scanCancelRequested = false; updateScopeChoices(); if (scanOutcome) $("scanMessage").textContent = scanOutcome; }
 }
 
 function renderFindings() {
   $("findingList").innerHTML = state.findings.map(item => `<div class="record-row"><span class="severity-tag">${esc(item.severity || "Unrated")}</span><span class="record-open"><span class="record-title">${esc(item.title)}</span><span class="record-subtitle">${esc(state.targets.find(target => target.id === item.target_id)?.domain || "Target unavailable")} / ${esc(item.asset || "Asset not specified")} / ${esc(timeText(item.created_at))}</span></span><span class="record-description">${esc(item.details || "")}</span><button class="quiet-button icon-button danger-text" onclick="removeFinding('${idSafe(item.id)}')" aria-label="Delete finding ${esc(item.title || "Untitled")}" title="Delete finding">${iconSvg("delete")}</button></div>`).join("") || '<p class="empty-state">No findings have been recorded.</p>';
 }
 async function removeFinding(id) {
+  const button = document.activeElement;
   if (!confirmDelete("Delete this finding from local records?")) return;
-  try { await api("/api/delete/finding", { finding_id: id, confirm: true }); await refresh(); renderFindings(); toast("Finding deleted."); }
-  catch (error) { toast(error.message); }
+  await withButtonBusy(button, "Deleting…", async () => {
+    try { await api("/api/delete/finding", { finding_id: id, confirm: true }); await refresh(); renderFindings(); toast("Finding deleted."); }
+    catch (error) { toast(error.message); }
+  });
 }
 function renderSelects() {
   const options = state.targets.map(target => `<option value="${idSafe(target.id)}">${esc(target.name)} / ${esc(target.domain)}</option>`).join("") || '<option value="">Create a target first</option>';
@@ -1029,11 +1413,14 @@ function openFinding(id) { modalReturnFocus = document.activeElement; renderSele
 async function addFinding() {
   const finding = { target_id: $("findingTarget").value, title: $("findingTitle").value.trim(), severity: $("findingSeverity").value, asset: $("findingAsset").value.trim(), details: $("findingDetails").value.trim(), remediation: $("findingFix").value.trim() };
   if (!finding.target_id || !finding.title) return toast("Choose a target and enter a finding title.");
-  try {
-    await api("/api/findings", finding); closeModal("findingModal");
-    $("findingTitle").value = ""; $("findingAsset").value = ""; $("findingDetails").value = ""; $("findingFix").value = "";
-    await refresh(); renderFindings(); toast("Finding saved.");
-  } catch (error) { toast(error.message); }
+  const button = document.querySelector("#findingModal .modalfoot .btn:last-child");
+  await withButtonBusy(button, "Saving finding…", async () => {
+    try {
+      await api("/api/findings", finding); closeModal("findingModal");
+      $("findingTitle").value = ""; $("findingAsset").value = ""; $("findingDetails").value = ""; $("findingFix").value = "";
+      await refresh(); renderFindings(); toast("Finding saved.");
+    } catch (error) { toast(`Finding was not saved: ${error.message}`); }
+  });
 }
 async function printReport() {
   if (reportBusy) return;
@@ -1068,6 +1455,11 @@ async function printReport() {
 }
 
 async function checkSetup() {
+  if (setupCheckBusy) return;
+  setupCheckBusy = true;
+  const checkButton = document.querySelector("#setup .view-heading button");
+  const checkButtonText = checkButton?.textContent;
+  if (checkButton) { checkButton.disabled = true; checkButton.textContent = "Checking…"; checkButton.setAttribute("aria-busy", "true"); }
   $("setupStatus").textContent = "CHECKING";
   $("runtimeStatus").textContent = "CHECKING";
   try {
@@ -1098,7 +1490,95 @@ async function checkSetup() {
       $("runtimeStatus").textContent = "UNAVAILABLE";
       $("runtimeInfo").innerHTML = `<p class="error-state">The active server configuration could not be read: ${esc(error.message)}</p>`;
     }
+  } finally {
+    setupCheckBusy = false;
+    if (checkButton) { checkButton.disabled = false; checkButton.textContent = checkButtonText; checkButton.removeAttribute("aria-busy"); }
   }
+}
+async function loadWorkspaceSummary() {
+  const node = $("workspaceSummary");
+  node.textContent = "Loading local workspace totals…";
+  try {
+    const summary = await api("/api/workspace/summary");
+    workspaceStats = summary;
+    node.innerHTML = `<div class="workspace-metrics"><div><span>PROJECTS</span><b>${summary.projects}</b></div><div><span>SAVED SESSIONS</span><b>${summary.sessions}</b></div><div><span>FINDINGS</span><b>${summary.findings}</b></div><div><span>NOTES</span><b>${summary.notes}</b></div><div><span>STORAGE</span><b>${(summary.storage_bytes / 1024 / 1024).toFixed(2)} MB</b></div></div><p>Data folder: <code>${esc(summary.data_dir)}</code></p>`;
+  } catch (error) { node.innerHTML = `<p class="error-state">Workspace information could not be loaded: ${esc(error.message)}</p><button class="quiet-button" onclick="loadWorkspaceSummary()">Retry</button>`; }
+}
+async function resetWorkspace() {
+  if (!workspaceStats) await loadWorkspaceSummary();
+  if (scanBusy || scanPreparation) { toast("Workspace reset is unavailable while a scan operation is active."); return; }
+  const summary = workspaceStats;
+  if (!summary) { toast("Workspace totals could not be loaded. Refresh them before resetting."); return; }
+  $("workspaceResetCounts").innerHTML = `<p><b>${summary.projects}</b> projects · <b>${summary.sessions}</b> saved sessions · <b>${summary.findings}</b> findings · <b>${summary.notes}</b> notes</p><p>Data folder: <code>${esc(summary.data_dir || "the configured local data folder")}</code></p><p>Also removes local evidence files, generated artifacts, and workspace activity.</p>`;
+  $("workspaceResetConfirm").value = "";
+  $("workspaceResetStatus").textContent = "";
+  $("confirmWorkspaceResetButton").disabled = true;
+  $("confirmWorkspaceResetButton").textContent = "Reset workspace";
+  $("workspaceResetDialog").showModal();
+  $("workspaceResetConfirm").focus();
+}
+function closeWorkspaceReset() {
+  if (workspaceResetBusy) return;
+  $("workspaceResetDialog").close();
+}
+$("workspaceResetConfirm").addEventListener("input", () => {
+  $("confirmWorkspaceResetButton").disabled = workspaceResetBusy || $("workspaceResetConfirm").value !== "RESET WORKSPACE";
+});
+async function confirmWorkspaceReset() {
+  if (workspaceResetBusy || $("workspaceResetConfirm").value !== "RESET WORKSPACE") return;
+  const summary = workspaceStats;
+  if (!summary) return;
+  workspaceResetBusy = true;
+  $("workspaceResetConfirm").disabled = true;
+  $("confirmWorkspaceResetButton").disabled = true;
+  $("confirmWorkspaceResetButton").textContent = "Resetting…";
+  $("workspaceResetStatus").textContent = "Saving pending notes and resetting the local workspace…";
+  try {
+    await flushNotes();
+    await api("/api/workspace/reset", { confirmation: "RESET WORKSPACE" });
+    workspaceStats = { projects: 0, sessions: 0, findings: 0, notes: 0, storage_bytes: 0, data_dir: summary.data_dir };
+    current = null; state = { targets: [], findings: [], activity: [] }; activeSession = null; activeSessionTargetId = "";
+    selectedSessionId = ""; selectedResultScope = "all"; sessionLoadToken++;
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i) || "";
+      if (key.startsWith("recondeck.open-notes.v1:") || key.startsWith("recondeck.note-draft.v1:")) sessionStorage.removeItem(key);
+    }
+    $("workspaceResetDialog").close();
+    render(); renderConsole(); await loadWorkspaceSummary(); showView("home"); toast("Workspace reset. Create a new target when ready.");
+  } catch (error) {
+    $("workspaceResetStatus").textContent = `Workspace reset failed: ${error.message}`;
+    $("workspaceResetStatus").classList.add("error-state");
+    $("confirmWorkspaceResetButton").textContent = "Retry reset";
+  } finally {
+    workspaceResetBusy = false;
+    $("workspaceResetConfirm").disabled = false;
+    $("confirmWorkspaceResetButton").disabled = $("workspaceResetConfirm").value !== "RESET WORKSPACE";
+  }
+}
+async function editProject(id, button = document.activeElement) {
+  const target = state.targets.find(item => item.id === id); if (!target) return;
+  const name = window.prompt("Project name", target.name); if (name === null) return;
+  const description = window.prompt("Project description", target.description || ""); if (description === null) return;
+  const programUrl = window.prompt("Public program URL (optional)", target.program_url || ""); if (programUrl === null) return;
+  const programRef = window.prompt("Program reference (optional)", target.program_ref || ""); if (programRef === null) return;
+  const authorizationNotes = window.prompt("Authorization notes", target.authorization_notes || ""); if (authorizationNotes === null) return;
+  await withButtonBusy(button, "Saving project…", async () => {
+    try { await api(`/api/targets/${id}/edit`, { name, description, program_url: programUrl, program_ref: programRef, authorization_notes: authorizationNotes }); await refresh(); toast("Project settings saved."); }
+    catch (error) { toast(`Project settings were not saved: ${error.message}`); }
+  });
+}
+async function deleteProject(id, button = document.activeElement) {
+  const target = state.targets.find(item => item.id === id); if (!target) return;
+  const sessions = target.recon_history?.length || 0, findings = state.findings.filter(item => item.target_id === id).length;
+  if (!confirmDelete(`Delete project “${target.name}”? This removes its ${target.scopes?.length || 0} scopes, ${sessions} saved sessions, ${findings} findings, notes, raw evidence and project files from local storage. This cannot be undone.`)) return;
+  await withButtonBusy(button, "Deleting project…", async () => {
+    try { await api("/api/delete/target", { target_id: id, confirm: true }); if (current?.id === id) current = null; await refresh(); toast("Project and associated local records deleted."); }
+    catch (error) { toast(`Project was not deleted: ${error.message}`); }
+  });
+}
+function exportProject(id) {
+  if (!state.targets.some(item => item.id === id)) return;
+  window.location.assign(`/api/targets/${id}/export`);
 }
 async function installTools() {
   if (setupBusy) return;

@@ -1,6 +1,8 @@
 # ReconDeck
 
-ReconDeck is a local workbench for organizing authorized attack-surface reviews. The interface and Python server run on your computer; runtime dependencies use only the Python standard library. ReconDeck is not a vulnerability verdict engine. Scan output is evidence to review.
+ReconDeck is a local workbench for organizing authorized attack-surface reviews. The interface and Python server run on your computer; its only Python runtime dependency is `publicsuffixlist`, a pure-Python Public Suffix List parser. ReconDeck is not a vulnerability verdict engine. Scan output is evidence to review.
+
+It is intended for security researchers and program participants who need a local place to track authorized scopes, run bounded reconnaissance, retain evidence and notes, and prepare reports. It collects passive and active surface observations through optional tools; it does not prove exploitability or replace a manual security assessment.
 
 ## Screenshots
 
@@ -16,21 +18,22 @@ ReconDeck is a local workbench for organizing authorized attack-surface reviews.
 
 ## Requirements
 
-- Declared Python range: 3.10–3.13 (64-bit recommended; reflected in the CI matrix). The exact Python version used for current Windows verification is not recorded.
+- Declared Python range: 3.10–3.13 (64-bit recommended; reflected in the CI matrix). Local Windows verification used Python 3.12.14.
 - A current browser for the local interface and print-to-PDF reports.
+- The Public Suffix List parser is installed from `requirements.txt`; its list is bundled locally and is not fetched at runtime.
 - Optional scanners, Go, Docker, and OS package managers are not needed to install or run the app. They are only relevant if you choose to use or install optional scanners.
 
 ## Platform status — early community release
 
-ReconDeck has currently been tested on Windows only. The project contains launch instructions and CI configuration for macOS and Linux, but those platforms have not been verified for this release and are not guaranteed to work. The declared Python range above comes from project configuration; it does not mean every Python/platform combination has been tested.
+Local verification used Windows. In GitHub Actions, the Python and JavaScript suites passed on Ubuntu and Windows with Python 3.10–3.13, and browser E2E passed on both operating systems. The macOS Python jobs are still queued. CI verifies these test environments, but does not establish compatibility across every Linux distribution or macOS setup. The declared Python range comes from project configuration; not every Python/platform combination has completed CI yet.
 
-We welcome feedback and issue reports from people trying ReconDeck on other platforms. Include the operating system and version, Python version, exact launch command, complete error message, and relevant logs after removing personal paths and other sensitive information. Do not attach target or workspace data, notes, cookies, credentials, tokens, or scan evidence. For security vulnerabilities, use the private process in [SECURITY.md](SECURITY.md), not a public issue.
+We welcome feedback from security researchers and other users. Use the [bug report](https://github.com/imshreevyas/recon1/issues/new?template=bug_report.yml), [feature request](https://github.com/imshreevyas/recon1/issues/new?template=feature_request.yml), or [usability feedback](https://github.com/imshreevyas/recon1/issues/new?template=usability_feedback.yml) form. Bug reports request the ReconDeck version, operating system, Python version, browser when relevant, reproduction steps, expected and actual behavior, and sanitized logs or synthetic screenshots. Never submit credentials, tokens, private target data, personal paths, notes, or scan evidence in a public issue. The private vulnerability-reporting mechanism still requires maintainer setup; see [SECURITY.md](SECURITY.md), and do not report vulnerabilities publicly.
 
 Use the `python` command on Windows and `python3` on macOS/Linux only to create the project virtual environment. After setup, all commands use that environment's Python; the Windows Python Launcher (`py`) is not required.
 
 ## Install and run
 
-Follow these steps from a clean checkout. ReconDeck has been tested on Windows only; macOS and Linux instructions are provided for feedback and remain unverified.
+Follow these steps from a clean checkout. Windows received local verification. Ubuntu Linux setup and browser flows passed in CI; macOS CI is pending, and installation has not been separately verified across macOS versions or Linux distributions.
 
 ### Windows (PowerShell)
 
@@ -72,9 +75,9 @@ To run the test suite after installation, use:
 
 
 
-### macOS and Linux (unverified)
+### macOS and Linux (early preview)
 
-These commands are provided for community feedback; macOS and Linux have not yet been verified for this release. Install Python 3.10–3.13, open a terminal in the project folder, and run:
+Linux Python and browser tests pass in CI; macOS Python jobs are pending. These commands are provided for an early preview and broader platform feedback. Install Python 3.10–3.13, open a terminal in the project folder, and run:
 
 ```sh
 python3 -m venv .venv
@@ -89,17 +92,36 @@ The install and test steps require no third-party Python packages today. `requir
 
 Open `http://127.0.0.1:8765`. Keep the terminal open while using ReconDeck; press Ctrl+C there to stop it. The server binds to loopback only. It does not expose an option to bind to a public or LAN interface.
 
+### Browser acceptance tests
+
+The dedicated Playwright suite uses Chromium, an isolated temporary workspace, synthetic scan fixtures, and a mocked public program import. It does not scan third-party systems.
+
+```powershell
+npm ci
+npm run install:browser
+npm run test:browser
+```
+
+Screenshots and failure traces are written under the ignored `test-results/` directory. Chromium is installed under the ignored `.playwright-browsers/` directory.
+
+See [release-readiness evidence](docs/RELEASE-READINESS.md) for the tested action inventory, observed results, and remaining acceptance gaps.
+
+Responsive viewport coverage runs at 1280×720, 1366×768, 1440×900, and 1920×1080. Browser zoom must be checked in a visible desktop browser because changing Playwright's device scale factor does not reproduce browser zoom. At each of 100%, 125%, and 150%, open Console, Targets, Manage Scopes, Workspace, and Tools & setup; check for clipped labels, horizontal scrolling, covered buttons, and modal controls below the viewport. Capture a screenshot for each zoom level if recording a release review. The automated viewport checks do not claim zoom coverage.
+
 ## Workflow
 
-1. **Home** shows the local readiness state, selected target, and saved evidence. Start here on first use.
-2. **Targets** lets you create a project and review its authorized scope. Confirm authorization and scope eligibility before scanning.
-3. **Target console** holds manual notes and compact panels for saved sessions, hosts, DNS/TLS, Email posture, HTTP clues, endpoints, and findings. Missing evidence is shown as unavailable or not collected; results are observations, not confirmed vulnerabilities.
-4. **Findings & Reports** lets you record reviewed evidence and prepare a local print view that can be saved as PDF.
-5. **Tools & setup** checks optional scanner availability and displays the running process, project, web asset, and data paths. ReconDeck does not install tools at startup. Installation requires choosing the install action and confirming it; the action may install Go, Nmap, or the allow-listed ProjectDiscovery tools/images using the detected package manager or Docker. Review the displayed commands and tool list before confirming.
+1. **Console** shows the active project, next-scan scope selection, field notes, and saved evidence. Use **+ New Target** in the header for first-time setup.
+2. The **New Target** wizard records project details, a public program URL/reference, authorization notes, and an initial scope. Creating a project does not confirm authorization or start reconnaissance. Open the scope list, compare it with the current program policy, and explicitly confirm each authorized boundary before scanning. Add explicit exclusions where the program policy requires them; exclusions override exact and wildcard inclusions.
+3. **Targets** shows each project's default scope, scope count, program reference, authorization state, saved-session count, and last scan. Open the workspace, edit project details, manage scopes, export project evidence, or delete a project with a data-removal confirmation.
+4. **Target console** holds manual notes and separate panels for next-scan configuration and saved evidence. Scan preparation now opens with elapsed time and real job events, then presents the existing review gate. Active checks do not start until you confirm the exact authorized host list.
+   A scan marked **Partial** has incomplete module evidence, for example because an optional tool or provider was unavailable, a request timed out, or a collection limit applied. Read the module statuses and limitations; missing evidence is not a clean security result.
+5. **Findings & Reports** lets you record reviewed evidence and prepare a local print view that can be saved as PDF.
+6. **Tools & setup** checks optional scanner availability and displays the running process, project, web asset, and data paths. ReconDeck does not install tools at startup. Installation requires choosing the install action and confirming it; the action may install Go, Nmap, or the allow-listed ProjectDiscovery tools/images using the detected package manager or Docker. Review the displayed commands and tool list before confirming.
+7. **Workspace** reports local storage totals, downloads a ZIP backup, and offers a destructive reset that requires typing `RESET WORKSPACE`. Create and verify a backup outside the workspace first. Reset is blocked while scan preparation or execution is active.
 
 Only assess targets and scopes for which you have current authorization. An exact domain scope such as `example.com` covers only that hostname. A wildcard scope such as `*.example.com` covers matching subdomains but not the apex, and must be added and confirmed explicitly. Discovered hostnames are candidates, never authorization. Target scans use the saved default scope; scope scans use only the explicitly selected scopes (up to four). Before discovered candidates are resolved or other active checks run, scan preparation shows discovered, authorized, and excluded candidate counts plus the exact host allowlist. Active checks require a second confirmation for that list; an empty list is blocked. See [`docs/TOOLS.md`](docs/TOOLS.md) for module limits and evidence caveats. No exploitation, credential testing, brute force, form submission, or access-control bypass is included.
 
-The **Email posture** panel runs passive MX, SPF TXT, and DMARC TXT queries for each selected authorized root-domain scope. These mail-domain queries use the operating system's configured DNS resolver and are reported separately from web-host A/AAAA inventory. Set `RECONDECK_DNS_SERVER` to one or more resolver IP addresses (comma- or space-separated) only if you want to choose resolvers explicitly; ReconDeck has no public-resolver fallback. DKIM queries run only for selector names explicitly entered for that scan (maximum 10); no selector list is guessed or enumerated. Exact-hostname and URL scopes show the module as not run. Record values, query names, resolver, raw DNS response bytes, statuses, and timestamps are stored in the scan session and included in the printable report. An absent record is a DNS observation, not a security verdict. No email is sent and no SMTP connection or authentication is attempted.
+The **Email posture** panel runs passive MX, SPF TXT, and DMARC TXT queries only when the selected exact scope represents a registrable root domain. A legacy `root_domain` entry such as `www.example.com` is shown as not applicable; the module never expands that authorization to `example.com`. Common multi-label public suffixes (such as `.co.uk`) are recognized locally; unknown suffix layouts are treated conservatively. Exact-hostname and URL scopes are not queried. These mail-domain queries use the operating system's configured DNS resolver and are reported separately from web-host A/AAAA inventory. Set `RECONDECK_DNS_SERVER` to one or more resolver IP addresses (comma- or space-separated) only if you want to choose resolvers explicitly; ReconDeck has no public-resolver fallback. DKIM queries run only for selector names explicitly entered for that scan (maximum 10); no selector list is guessed or enumerated. Record values, query names, resolver, raw DNS response bytes, statuses, and timestamps are stored in the scan session and included in the printable report. An absent record is a DNS observation, not a security verdict. No email is sent and no SMTP connection or authentication is attempted.
 
 ## Local data and privacy
 
@@ -113,7 +135,7 @@ By default, all local records are stored beside the project in `recondeck-data/`
 
 These files can contain target names, authorized scope values, notes, imported program details, and scan evidence. They are intentionally ignored by Git. The editor saves notes to these local files; browser storage is used only for legacy note import and open-tab preferences. ReconDeck does not send workspace records to an external AI service.
 
-To back up data, stop the app and copy the entire `recondeck-data/` directory to a secure location. To remove it, stop the app and delete that directory. Reports saved from the browser's print dialog are stored wherever you choose and are not included in the workspace backup. Deleting a target in the app also deletes that target's local folder and related findings; review the confirmation carefully.
+Use **Workspace → Backup / export workspace** to download a ZIP of locally stored project data, scopes, notes, scan sessions, findings, and raw evidence. Project cards also provide a per-project ZIP export. Browser print-to-PDF reports are saved wherever you choose and are not included in the workspace backup. To reset data through the app, create an external backup, choose **Reset workspace**, review the listed data categories, and type `RESET WORKSPACE`. Reset is limited to the configured local data folder and leaves source code, dependencies, tools, and application settings in place. Deleting a target removes its local project folder and associated findings; review that confirmation carefully.
 
 For isolated use, set `RECONDECK_DATA_DIR` to a directory you control. To use another available local port, set `RECONDECK_PORT` to an integer from 1 to 65535. The bind address remains `127.0.0.1`. `RECONDECK_OPEN_BROWSER=0` starts the server without opening a browser (useful for headless checks). For example, in PowerShell:
 
@@ -140,6 +162,7 @@ Run the complete suite with the virtual environment's Python:
 
 ```sh
 python -m unittest discover -s tests -v
+node --test tests/notes-autosave.test.js tests/report.test.js
 ```
 
 Then run static syntax checks:
@@ -149,11 +172,11 @@ python -m compileall -q app.py recondeck tests
 node --check web/app.js
 ```
 
-The CI workflow is configured for Windows, macOS, and Linux with Python 3.10–3.13, but the current release has been tested on Windows only. macOS and Linux remain unverified; workflow configuration is not a compatibility guarantee. CI does not run scans or install reconnaissance tools. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
+The CI workflow is configured for Windows, macOS, and Linux with Python 3.10–3.13. Ubuntu and Windows Python/JavaScript suites and browser E2E passed in PR run [#18](https://github.com/imshreevyas/recon1/actions/runs/47208966545); macOS Python jobs are still queued. CI does not establish compatibility across all system configurations, run scans, or install reconnaissance tools. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
 
 ## Security reporting
 
-Please do not report a vulnerability in a public issue. Follow [`SECURITY.md`](SECURITY.md) for private reporting guidance.
+Do not report a vulnerability in a public issue. Maintainers must enable and verify GitHub Private vulnerability reporting before inviting private reports; this repository does not currently advertise a verified private channel. See [`SECURITY.md`](SECURITY.md) for the setup requirement.
 
 ## License
 

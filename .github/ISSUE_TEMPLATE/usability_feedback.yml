@@ -1,0 +1,38 @@
+name: Usability feedback
+description: Share feedback about a confusing or difficult workflow
+title: "[Usability] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic examples. Do not include credentials, tokens, private URLs, target data, notes, or scan evidence. If you found a reproducible defect, use the Bug report form.
+  - type: input
+    id: version
+    attributes:
+      label: ReconDeck version or commit
+    validations:
+      required: false
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system, Python version, and browser
+    validations:
+      required: false
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Workflow you were trying to complete
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: What was confusing or difficult?
+    validations:
+      required: true
+  - type: textarea
+    id: improvement
+    attributes:
+      label: What would make the workflow clearer?
+    validations:
+      required: false

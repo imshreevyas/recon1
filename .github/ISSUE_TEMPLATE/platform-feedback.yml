@@ -7,7 +7,7 @@ body:
       value: |
         ReconDeck has currently been tested on Windows only. macOS and Linux are unverified for this early community release.
 
-        Do not include target or workspace data, notes, scan evidence, cookies, credentials, tokens, or private URLs. Remove personal paths and sanitize logs before sharing. For security vulnerabilities, use the private process in `SECURITY.md`, not a public issue.
+        Do not include target or workspace data, notes, scan evidence, cookies, credentials, tokens, or private URLs. Remove personal paths and sanitize logs before sharing. Do not report security vulnerabilities in a public issue. `SECURITY.md` explains that a private reporting channel requires maintainer setup and verification.
   - type: input
     id: os
     attributes:
