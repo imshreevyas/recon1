@@ -31,9 +31,12 @@ module.exports = async () => {
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   const logFile = path.join(path.dirname(stateFile), 'browser-server.log');
   const logFd = fs.openSync(logFile, 'w');
-  const python = process.platform === 'win32'
+  const localPython = process.platform === 'win32'
     ? path.join(root, '.venv', 'Scripts', 'python.exe')
-    : (process.env.PYTHON || 'python3');
+    : path.join(root, '.venv', 'bin', 'python');
+  const python = process.env.PYTHON || (fs.existsSync(localPython)
+    ? localPython
+    : (process.platform === 'win32' ? 'python' : 'python3'));
   const child = spawn(python, ['app.py'], {
     cwd: root,
     windowsHide: true,
