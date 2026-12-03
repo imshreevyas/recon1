@@ -25,7 +25,7 @@ It is intended for security researchers and program participants who need a loca
 
 ## Platform status — early community release
 
-ReconDeck has currently been tested on Windows only. The project contains launch instructions and CI configuration for macOS and Linux, but those platforms have not been verified for this release and are not guaranteed to work. The declared Python range above comes from project configuration; it does not mean every Python/platform combination has been tested.
+Local verification used Windows. In GitHub Actions, the Python and JavaScript suites passed on Ubuntu and Windows with Python 3.10–3.13, and browser E2E passed on both operating systems. The macOS Python jobs are still queued. CI verifies these test environments, but does not establish compatibility across every Linux distribution or macOS setup. The declared Python range comes from project configuration; not every Python/platform combination has completed CI yet.
 
 We welcome feedback from security researchers and other users. Use the [bug report](https://github.com/imshreevyas/recon1/issues/new?template=bug_report.yml), [feature request](https://github.com/imshreevyas/recon1/issues/new?template=feature_request.yml), or [usability feedback](https://github.com/imshreevyas/recon1/issues/new?template=usability_feedback.yml) form. Bug reports request the ReconDeck version, operating system, Python version, browser when relevant, reproduction steps, expected and actual behavior, and sanitized logs or synthetic screenshots. Never submit credentials, tokens, private target data, personal paths, notes, or scan evidence in a public issue. The private vulnerability-reporting mechanism still requires maintainer setup; see [SECURITY.md](SECURITY.md), and do not report vulnerabilities publicly.
 
@@ -33,7 +33,7 @@ Use the `python` command on Windows and `python3` on macOS/Linux only to create 
 
 ## Install and run
 
-Follow these steps from a clean checkout. ReconDeck has been tested on Windows only; macOS and Linux instructions are provided for feedback and remain unverified.
+Follow these steps from a clean checkout. Windows received local verification. Ubuntu Linux setup and browser flows passed in CI; macOS CI is pending, and installation has not been separately verified across macOS versions or Linux distributions.
 
 ### Windows (PowerShell)
 
@@ -75,9 +75,9 @@ To run the test suite after installation, use:
 
 
 
-### macOS and Linux (unverified)
+### macOS and Linux (early preview)
 
-These commands are provided for community feedback; macOS and Linux have not yet been verified for this release. Install Python 3.10–3.13, open a terminal in the project folder, and run:
+Linux Python and browser tests pass in CI; macOS Python jobs are pending. These commands are provided for an early preview and broader platform feedback. Install Python 3.10–3.13, open a terminal in the project folder, and run:
 
 ```sh
 python3 -m venv .venv
@@ -172,7 +172,7 @@ python -m compileall -q app.py recondeck tests
 node --check web/app.js
 ```
 
-The CI workflow is configured for Windows, macOS, and Linux with Python 3.10–3.13, but the current release has been tested on Windows only. macOS and Linux remain unverified; workflow configuration is not a compatibility guarantee. CI does not run scans or install reconnaissance tools. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
+The CI workflow is configured for Windows, macOS, and Linux with Python 3.10–3.13. Ubuntu and Windows Python/JavaScript suites and browser E2E passed in PR run [#18](https://github.com/imshreevyas/recon1/actions/runs/47208966545); macOS Python jobs are still queued. CI does not establish compatibility across all system configurations, run scans, or install reconnaissance tools. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
 
 ## Security reporting
 

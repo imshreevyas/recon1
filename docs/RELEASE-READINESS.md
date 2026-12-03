@@ -58,13 +58,14 @@ The browser harness starts the app on a random loopback port, checks that its re
 | Reset preserves global preference | PASS | Browser test `workspace backup, reset cancel/confirm, and four responsive viewports`: localStorage preference remains and sessionStorage draft clears |
 | Reset protects active operations | PASS | API test `test_workspace_reset_rejects_active_preparation_and_active_execution` |
 | Reset and backup snapshot serialization | PASS | API test `test_workspace_reset_waits_for_backup_snapshot_to_finish`; backup is streamed and has no user-selected destination path to overlap |
-| File symlink escape protection | PARTIAL / UNVERIFIED | Test `test_workspace_reset_unlinks_file_symlink_without_touching_external_sentinel` is present but skipped because this account cannot create file symlinks. Linux CI has not run. |
-| Directory symlink escape protection | PARTIAL / UNVERIFIED | Existing `test_workspace_reset_rejects_target_symlink_escape` is preserved but skipped because this account cannot create directory symlinks. Linux CI has not run. |
+| File symlink escape protection | PASS in Linux CI; local test skipped | Test `test_workspace_reset_unlinks_file_symlink_without_touching_external_sentinel` passed on Ubuntu; this Windows account cannot create file symlinks. |
+| Directory symlink escape protection | PASS in Linux CI; local test skipped | Test `test_workspace_reset_rejects_target_symlink_escape` passed on Ubuntu; this Windows account cannot create directory symlinks. |
 | Windows junction protection | PASS | API test `test_workspace_reset_rejects_windows_junction_escape`; isolated outside sentinel remained intact |
 | Responsive viewport overflow | PASS | Playwright checked 1280×720, 1366×768, 1440×900, and 1920×1080 with no horizontal document overflow |
 | Actual browser zoom at 100%, 125%, and 150% | NOT RUN | Requires a visible browser interaction. Device scale factor was not substituted for zoom. Checklist is in README under Browser acceptance tests. |
-| Windows regression | PASS (local) | Full Python, JavaScript, and Playwright suites passed on Windows; two filesystem symlink tests and the POSIX-only ordering test skipped |
-| Linux regression | NOT RUN | `wsl.exe --status` reported that Windows Subsystem for Linux is not installed. Workflow is configured but configuration is not execution evidence. |
+| Windows regression | PASS (local and CI) | Full local Python, JavaScript, and Playwright suites passed; PR CI Python 3.10–3.13 and Windows browser E2E passed. Local file/directory symlink tests and POSIX-only ordering test skip on this host. |
+| Linux regression | PASS in PR CI | Ubuntu Python 3.10–3.13 and Ubuntu browser E2E passed in workflow run [#18](https://github.com/imshreevyas/recon1/actions/runs/47208966545). |
+| macOS regression | QUEUED | Python 3.10–3.13 jobs in PR CI run #18 have not been assigned runners yet. |
 | Existing scope/security regression | PASS (local) | Full Python suite includes scope boundary, exclusions, path traversal, local Host/origin restrictions, process cancellation, import SSRF safeguards, and synthetic scanner tests |
 
 ## Asynchronous action inventory and remaining coverage
@@ -88,13 +89,13 @@ The shared `api()` helper enforces a 30-second request timeout; helper use does 
 
 ## Platform and manual checks
 
-The workflow `.github/workflows/tests.yml` runs Python and JavaScript suites on Ubuntu, Windows, and macOS with Python 3.10–3.13, and browser E2E on Ubuntu and Windows. The Linux-specific directory/file symlink checks, process cleanup, path enforcement, and reset behavior have configured CI coverage, but no Linux job was run in this environment. JavaScript unit tests were added to the matrix job. WSL is unavailable. The local PR-ready branch is `feature/ux-stabilization`; push approval is still required before GitHub can run the workflow:
+The workflow `.github/workflows/tests.yml` runs Python and JavaScript suites on Ubuntu, Windows, and macOS with Python 3.10–3.13, and browser E2E on Ubuntu and Windows. In PR run [#18](https://github.com/imshreevyas/recon1/actions/runs/47208966545), every Ubuntu and Windows Python job and both browser E2E jobs passed. The Linux symlink, process cleanup, scope, and reset tests therefore have actual CI evidence. Four macOS Python jobs remain queued. Windows browser CI initially exposed that the harness assumed a repository `.venv` and compared lexical temp paths against Python's canonical path; it now receives setup-python's explicit interpreter and compares real paths. No tests were weakened.
 
 ```powershell
 git push -u origin feature/ux-stabilization
 ```
 
-Then open a pull request for that branch; the `push` and `pull_request` workflow triggers run the configured matrix. No push, commit, or merge to main was made.
+The feature branch is pushed and PR #2 targets `main`. Later commits contain only the targeted Windows CI harness fixes; no merge to main was made.
 
 Manual browser zoom at 100%, 125%, and 150% remains unverified. The current screenshots in `docs/images/` were inspected and show only synthetic `example.com`, documentation-range addresses, and fictional evidence.
 
@@ -113,4 +114,4 @@ The 14 named synthetic screenshots plus three additional viewport screenshots ar
 
 ## Release assessment
 
-Verified scope, scan lifecycle, session history, reset, action feedback, and responsive viewport changes are locally regression-tested. Local Windows regression is green with three skips. Public stable release is **NO-GO** pending the remaining loading-audit branches, actual desktop zoom review, and successful Linux/Windows/macOS CI evidence. No known blocking implementation defect surfaced in tested paths. Community preview preparation is complete, conditional on maintainers configuring GitHub Private vulnerability reporting and running the workflow before inviting external reports. No third-party reconnaissance ran, and the user's real workspace was not reset or modified.
+Verified scope, scan lifecycle, session history, reset, action feedback, and responsive viewport changes are locally regression-tested. Linux and Windows PR CI checks pass; macOS Python jobs remain queued. Public stable release is **NO-GO** pending the remaining loading-audit branches, actual desktop zoom review, completed macOS CI evidence, and maintainer verification of private vulnerability reporting. No known blocking implementation defect surfaced in tested paths. No third-party reconnaissance ran, and the user's real workspace was not reset or modified.
