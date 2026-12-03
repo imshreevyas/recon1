@@ -13,7 +13,11 @@ function checkServer(port, expectedDataDir) {
       response.on('end', () => {
         try {
           const diagnostics = JSON.parse(body);
-          const matchesWorkspace = path.resolve(diagnostics.data_dir).toLowerCase() === path.resolve(expectedDataDir).toLowerCase();
+          const normalizeWorkspacePath = value => {
+            const resolved = fs.realpathSync.native(value).replace(/^\\\\\?\\/, '');
+            return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+          };
+          const matchesWorkspace = normalizeWorkspacePath(diagnostics.data_dir) === normalizeWorkspacePath(expectedDataDir);
           resolve(response.statusCode === 200 && matchesWorkspace ? '' : `HTTP ${response.statusCode}; isolated workspace match: ${matchesWorkspace}`);
         }
         catch { resolve(`HTTP ${response.statusCode}; invalid diagnostics response`); }
