@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -10,6 +11,26 @@ from recondeck import tooling
 
 
 class ToolingTests(unittest.TestCase):
+    def test_scan_cancellation_stops_owned_child_process_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ready = Path(folder) / "child-ready"
+            marker = Path(folder) / "child-survived"
+            child = "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(5); pathlib.Path(sys.argv[2]).write_text('alive')"
+            parent = "import os,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2],sys.argv[3]]); " \
+                     "while_not_ready=True\nwhile not os.path.exists(sys.argv[2]): time.sleep(.01)\ntime.sleep(20)"
+            event = threading.Event(); tooling.bind_scan_cancel_event(event)
+            timer = threading.Timer(.45, event.set); timer.start()
+            started = time.monotonic()
+            try:
+                with self.assertRaises(tooling.ScanCancelled):
+                    tooling._run([sys.executable, "-c", parent, child, str(ready), str(marker)], timeout=8, max_output_bytes=1024)
+            finally:
+                timer.join(); tooling.bind_scan_cancel_event(None)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertTrue(ready.exists())
+            time.sleep(5.2)
+            self.assertFalse(marker.exists(), "the child process continued after scan cancellation")
+
     def test_normal_output_and_stdin_are_captured(self):
         script = "import sys; value=sys.stdin.read(); print('out:'+value); print('diagnostic', file=sys.stderr)"
         result = tooling._run([sys.executable, "-c", script], input_text="input", max_output_bytes=1024)

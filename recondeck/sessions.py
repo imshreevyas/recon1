@@ -19,6 +19,8 @@ def select_scan_scopes(target: dict, scan_type: str, scope_ids, expired) -> list
         raise ValueError("The selected scope no longer exists. Refresh and choose again.")
     selected = [dict(scopes[scope_id]) for scope_id in selected_ids]
     for scope in selected:
+        if scope.get("excluded") is True:
+            raise ValueError("An excluded scope cannot be selected for a scan.")
         if scope.get("type") in {"root_domain", "wildcard"} and not (
             scope.get("coverage_reviewed") is True
             and scope.get("coverage") == ("wildcard" if scope.get("type") == "wildcard" else "exact")

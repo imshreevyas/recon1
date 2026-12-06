@@ -1,38 +1,27 @@
-# Contributing
+# Contributing to ReconDeck
 
-Thanks for helping improve ReconDeck. Keep contributions focused on local operation, clear evidence presentation, and authorized scope handling.
+Thanks for helping improve ReconDeck. It is an open-source, local-first reconnaissance and security research workspace. Contributions should keep authorization boundaries explicit, preserve evidence integrity, and make limitations visible. ReconDeck is not a comprehensive automated vulnerability scanner.
 
-## Set up and verify
+## Before opening a pull request
 
-The project declares Python 3.10–3.13 in its CI configuration. ReconDeck has currently been tested on Windows only; macOS and Linux remain unverified for this early community release. The exact Python version used for the current Windows verification is not recorded. Follow the platform-specific virtual environment commands in [README.md](README.md), noting that its macOS/Linux commands are unverified. From the repository root, the full test command is:
+- Open an issue first for broad changes; keep pull requests focused.
+- Do not add telemetry, expose the loopback-only server, or add reconnaissance integrations without a separately reviewed proposal.
+- Use synthetic fixtures, reserved example domains, and isolated temporary workspaces in tests. Do not run scans against third-party systems for development or CI.
+- Do not commit real workspace data, target details, scan evidence, personal paths, credentials, tokens, browser binaries, virtual environments, or generated test artifacts.
+- Preserve explicit authorization, scope exclusions, process cleanup, local storage boundaries, and evidence provenance.
+
+## Local checks
+
+Create the project virtual environment and install the declared requirements as described in [README.md](README.md). Run:
 
 ```sh
 python -m unittest discover -s tests -v
-```
-
-Also run:
-
-```sh
-python -m compileall -q app.py recondeck tests
+node --test tests/notes-autosave.test.js tests/report.test.js
 node --check web/app.js
 ```
 
-The test suite uses temporary workspaces and loopback API servers. Do not point tests at a personal ReconDeck data directory. CI runs tests and static syntax checks only; it does not install scanners or perform scans.
+For browser acceptance tests, install Node dependencies and the Playwright Chromium browser, then run `npm run test:browser`. The browser harness uses synthetic data and an isolated temporary workspace.
 
-## Platform feedback and issue reports
+## Reporting changes
 
-We welcome reports from users trying ReconDeck on macOS, Linux, or other environments. Please include the operating system and version, Python version, exact launch command, complete error message, and relevant sanitized logs. Remove personal paths and redact secrets. Never attach target or workspace data, notes, cookies, credentials, tokens, or scan evidence. Report security vulnerabilities through the private process in [SECURITY.md](SECURITY.md), not in a public issue.
-
-## Contribution expectations
-
-- Preserve local API contracts, existing workspace formats, and user data unless a separately reviewed migration is required.
-- Keep the server bound to loopback and validate user-controlled IDs and paths before file access.
-- Keep authorization confirmation visible and never expand a saved scope automatically.
-- Do not add exploitation, credential testing, brute force, form submission, or access-control bypass.
-- Treat scan output as evidence, with unavailable, partial, failed, and empty results represented accurately.
-- Optional tool setup must remain an explicit user action and name what it can install.
-- Add or update tests for behavior changes. Never include real target details, scan evidence, secrets, personal paths, or machine-specific configuration in a change.
-
-## Pull requests
-
-Describe the user-visible change, compatibility impact, and verification commands/results. Keep unrelated formatting or generated files out of the change. For security issues, use the private process in [SECURITY.md](SECURITY.md), not a public pull request.
+Describe the user-visible behavior, security or data implications, tests run, and any platform limitations. Screenshots should contain only synthetic information. For suspected vulnerabilities, follow [SECURITY.md](SECURITY.md); do not disclose them in a public issue or pull request.

@@ -1,4 +1,4 @@
-.app-shell { display: grid; width: 100%; height: 100dvh; min-height: 640px; grid-template-rows: 48px 34px minmax(0, 1fr) 42px; overflow: hidden; background: var(--bg); }
+.app-shell { display: grid; width: 100%; height: 100dvh; min-height: 640px; grid-template-rows: 48px 34px minmax(0, 1fr) auto; overflow: hidden; background: var(--bg); }
 .topbar { display: grid; grid-template-columns: minmax(210px, 1fr) auto minmax(340px, 1fr); align-items: center; gap: 1.2rem; padding: 0 1rem; border-bottom: 1px solid var(--line); background: #080e0a; }
 .brand { display: flex; align-items: baseline; gap: .55rem; min-width: 0; white-space: nowrap; }
 .brand-name { color: var(--green-bright); font-size: .82rem; font-weight: 700; letter-spacing: .13em; }

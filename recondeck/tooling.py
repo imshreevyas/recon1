@@ -46,6 +46,15 @@ def _configured_output_limit() -> int:
 
 
 MAX_OUTPUT_BYTES = _configured_output_limit()
+_CANCEL_CONTEXT = threading.local()
+
+
+class ScanCancelled(Exception):
+    """Raised after a scan-owned child process has been stopped cooperatively."""
+
+
+def bind_scan_cancel_event(event) -> None:
+    _CANCEL_CONTEXT.event = event
 
 
 class BoundedCompletedProcess(subprocess.CompletedProcess):
@@ -107,23 +116,66 @@ def _close_windows_job(handle) -> None:
         kernel32.CloseHandle(wintypes.HANDLE(int(handle)))
 
 
+def _resume_windows_process(process: subprocess.Popen) -> None:
+    """Resume a newly created suspended process after assigning its job object."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    class ThreadEntry32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG), ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry32)]
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry32)]
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)
+    if snapshot == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), "Could not inspect the suspended scan process thread.")
+    try:
+        entry = ThreadEntry32(); entry.dwSize = ctypes.sizeof(entry)
+        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == process.pid:
+                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)
+                if thread:
+                    try:
+                        if kernel32.ResumeThread(thread) != 0xFFFFFFFF:
+                            return
+                    finally:
+                        kernel32.CloseHandle(thread)
+            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    raise OSError(ctypes.get_last_error(), "Could not resume the scan tool process thread.")
+
+
 def _terminate_process_tree(process: subprocess.Popen, windows_job=None) -> None:
     if os.name == "nt":
         if windows_job:
-            _close_windows_job(windows_job)
+            try:
+                _close_windows_job(windows_job)
+            except (OSError, PermissionError):
+                pass
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
+                try: process.kill()
+                except (OSError, PermissionError, ProcessLookupError): pass
             return
         try:
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=5, check=False, shell=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, PermissionError, subprocess.TimeoutExpired):
             pass
         if process.poll() is None:
-            process.kill()
+            try: process.kill()
+            except (OSError, PermissionError, ProcessLookupError): pass
         return
     # Do not reap the group leader before the final signal. On POSIX, the
     # leader PID is also the process-group ID; reaping it can let the OS reuse
@@ -131,6 +183,16 @@ def _terminate_process_tree(process: subprocess.Popen, windows_job=None) -> None
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
+        return
+    except (PermissionError, OSError):
+        # If group signaling is restricted, still stop the direct child. Do not
+        # issue a later killpg after this failure because the group ID may not
+        # be owned by this process.
+        if process.poll() is None:
+            try:
+                process.kill()
+            except (OSError, PermissionError, ProcessLookupError):
+                pass
         return
     time.sleep(0.25)
     try:
@@ -142,17 +204,32 @@ def _terminate_process_tree(process: subprocess.Popen, windows_job=None) -> None
         # SIGTERM. Descendants have already received SIGTERM; still ensure the
         # direct child cannot survive the cleanup.
         if process.poll() is None:
-            process.kill()
+            try:
+                process.kill()
+            except (OSError, PermissionError, ProcessLookupError):
+                pass
+    except OSError:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except (OSError, PermissionError, ProcessLookupError):
+                pass
 
 
 def _run(args: list[str], timeout: int = 12, input_text: str | None = None,
          max_output_bytes: int | None = None) -> subprocess.CompletedProcess:
     """Run one fixed argument vector with concurrent, bounded pipe capture."""
     limit = MAX_OUTPUT_BYTES if max_output_bytes is None else max(1, min(MAX_CONFIGURABLE_OUTPUT_BYTES, int(max_output_bytes)))
-    popen_options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    popen_options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004} if os.name == "nt" else {"start_new_session": True}
     process = subprocess.Popen(args, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **popen_options)
     windows_job = _create_windows_job(process)
+    if os.name == "nt":
+        try:
+            _resume_windows_process(process)
+        except Exception:
+            _terminate_process_tree(process, windows_job)
+            raise
 
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     lock = threading.Lock()
@@ -216,7 +293,14 @@ def _run(args: list[str], timeout: int = 12, input_text: str | None = None,
 
     deadline = time.monotonic() + timeout
     timed_out = False
+    cancelled = False
+    cancel_event = getattr(_CANCEL_CONTEXT, "event", None)
     while process.poll() is None or not readers_done.is_set():
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            _terminate_process_tree(process, windows_job)
+            windows_job = None
+            break
         if output_exceeded.is_set():
             _terminate_process_tree(process, windows_job)
             windows_job = None
@@ -258,6 +342,8 @@ def _run(args: list[str], timeout: int = 12, input_text: str | None = None,
         exc = subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
         exc.output_truncated = truncated
         raise exc
+    if cancelled:
+        raise ScanCancelled("Scan cancellation stopped the active tool process.")
     return BoundedCompletedProcess(args, process.returncode, stdout, stderr, truncated)
 
 

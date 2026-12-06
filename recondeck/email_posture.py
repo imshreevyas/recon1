@@ -11,6 +11,8 @@ import struct
 import sys
 from pathlib import Path
 
+from publicsuffixlist import PublicSuffixList
+
 from .scope import normalize_domain
 from .storage import timestamp
 
@@ -18,6 +20,14 @@ DNS_TYPES = {"MX": 15, "TXT": 16}
 DNS_TIMEOUT = 2.0
 MAX_SELECTORS = 10
 MAX_DNS_PACKET = 65535
+_PUBLIC_SUFFIXES = PublicSuffixList()
+
+
+def is_registrable_root_domain(value: str) -> bool:
+    """Return whether this exact authorized hostname is the PSL registrable domain."""
+    host = normalize_domain(value)
+    registrable = _PUBLIC_SUFFIXES.privatesuffix(host)
+    return bool(registrable) and str(registrable).lower().rstrip(".") == host
 
 
 class DNSFormatError(ValueError):
@@ -296,12 +306,21 @@ def query_dns(name: str, record_type: str) -> dict:
         return evidence
     identifier = secrets.randbits(16)
     query = _build_query(name, record_type, identifier)
+    try:
+        timeout = min(8.0, max(0.25, float(os.environ.get("RECONDECK_DNS_TIMEOUT", DNS_TIMEOUT))))
+    except ValueError:
+        timeout = DNS_TIMEOUT
+    try:
+        retries = min(2, max(0, int(os.environ.get("RECONDECK_DNS_RETRIES", "1"))))
+    except ValueError:
+        retries = 1
     failures = []
     for resolver in resolvers[:3]:
-        try:
-            packet = _dns_exchange(resolver, query)
+        for attempt in range(retries + 1):
+          try:
+            packet = _dns_exchange(resolver, query, timeout=timeout)
             if len(packet) >= 4 and struct.unpack("!H", packet[2:4])[0] & 0x0200:
-                packet = _dns_exchange(resolver, query, tcp=True)
+                packet = _dns_exchange(resolver, query, timeout=timeout, tcp=True)
             parsed = _parse_response(packet, identifier, record_type, name)
             if parsed["status"] == "truncated":
                 parsed = {"status": "unavailable", "records": [], "detail": "DNS response remained truncated after retrying over TCP."}
@@ -314,13 +333,20 @@ def query_dns(name: str, record_type: str) -> dict:
             if evidence["status"] != "resolver_error":
                 return evidence
             failures.append(f"{resolver}: {parsed.get('detail', 'DNS resolver error')}")
-        except (socket.timeout, TimeoutError) as exc:
-            failures.append(f"{resolver}: {type(exc).__name__}")
-        except DNSFormatError as exc:
+          except (socket.timeout, TimeoutError) as exc:
+            evidence["resolver"] = resolver
+            failures.append(f"{resolver}: {type(exc).__name__} (attempt {attempt + 1}/{retries + 1})")
+            if attempt < retries:
+                continue
+            break
+          except DNSFormatError as exc:
             evidence.update(status="malformed", resolver=resolver, raw_response_hex=locals().get("packet", b"").hex(), error=str(exc))
             failures.append(f"{resolver}: malformed response: {exc}")
-        except OSError as exc:
+            break
+          except OSError as exc:
             failures.append(f"{resolver}: {type(exc).__name__}: {str(exc)[:160]}")
+            break
+          break
     if failures and all("timeout" in item.lower() for item in failures):
         evidence.update(status="timed_out", error="; ".join(failures))
     elif evidence["status"] == "malformed":
