@@ -4,9 +4,9 @@ ReconDeck handles locally stored scope, notes, and scan evidence. Do not report 
 
 ## Private vulnerability reporting
 
-This checkout does not establish a private reporting address or other verified private contact channel. Repository maintainers must enable and verify GitHub's **Private vulnerability reporting** feature in the repository settings before inviting external security reports. After it is enabled, use the repository's **Report a vulnerability** link to submit a private advisory. Until maintainers confirm that channel is available, no private reporting channel is advertised here.
+GitHub Private vulnerability reporting is enabled for this repository. To report a suspected security issue, open the repository's **Security** page and select **Report a vulnerability**. This creates a private advisory visible to the maintainers; do not report vulnerability details through public issues, discussions, or pull requests.
 
-Include a concise description, affected version or commit, impact, and reproducible steps using a synthetic or otherwise safe example. Avoid sharing exploit details publicly while maintainers assess the report.
+Include the affected version or commit, a concise description of the impact, and reproducible steps. Use a synthetic example where possible. Do not include real credentials, tokens, private target data, or scan evidence unless the maintainers request it through the private advisory. Please allow maintainers time to assess and respond; no response-time commitment has been established.
 
 ## Supported versions
 
