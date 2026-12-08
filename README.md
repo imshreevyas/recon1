@@ -25,15 +25,15 @@ It is intended for security researchers and program participants who need a loca
 
 ## Platform status — early community release
 
-Local verification used Windows. In GitHub Actions, the Python and JavaScript suites passed on Ubuntu and Windows with Python 3.10–3.13, and browser E2E passed on both operating systems. The macOS Python jobs are still queued. CI verifies these test environments, but does not establish compatibility across every Linux distribution or macOS setup. The declared Python range comes from project configuration; not every Python/platform combination has completed CI yet.
+Local hands-on verification was performed on Windows. The current GitHub Actions matrix passed the Python and JavaScript suites on Ubuntu, macOS, and Windows with Python 3.10–3.13; browser E2E passed on Ubuntu and Windows. CI installs the declared dependencies and runs the automated suites, but does not establish compatibility across every operating-system version, Linux distribution, browser, or machine configuration.
 
-We welcome feedback from security researchers and other users. Use the [bug report](https://github.com/imshreevyas/recon1/issues/new?template=bug_report.yml), [feature request](https://github.com/imshreevyas/recon1/issues/new?template=feature_request.yml), or [usability feedback](https://github.com/imshreevyas/recon1/issues/new?template=usability_feedback.yml) form. Bug reports request the ReconDeck version, operating system, Python version, browser when relevant, reproduction steps, expected and actual behavior, and sanitized logs or synthetic screenshots. Never submit credentials, tokens, private target data, personal paths, notes, or scan evidence in a public issue. The private vulnerability-reporting mechanism still requires maintainer setup; see [SECURITY.md](SECURITY.md), and do not report vulnerabilities publicly.
+We welcome feedback from security researchers and other users. Use the [bug report](https://github.com/imshreevyas/recon1/issues/new?template=bug_report.yml), [feature request](https://github.com/imshreevyas/recon1/issues/new?template=feature_request.yml), or [usability feedback](https://github.com/imshreevyas/recon1/issues/new?template=usability_feedback.yml) form. Bug reports request the ReconDeck version, operating system, Python version, browser when relevant, reproduction steps, expected and actual behavior, and sanitized logs or synthetic screenshots. Never submit credentials, tokens, private target data, personal paths, notes, or scan evidence in a public issue. For security vulnerabilities, use GitHub's private **Report a vulnerability** option described in [SECURITY.md](SECURITY.md); do not post vulnerability details publicly.
 
 Use the `python` command on Windows and `python3` on macOS/Linux only to create the project virtual environment. After setup, all commands use that environment's Python; the Windows Python Launcher (`py`) is not required.
 
 ## Install and run
 
-Follow these steps from a clean checkout. Windows received local verification. Ubuntu Linux setup and browser flows passed in CI; macOS CI is pending, and installation has not been separately verified across macOS versions or Linux distributions.
+Follow these steps from a clean checkout. Windows received local hands-on verification. The dependency installation and automated test suites passed in CI on Ubuntu, macOS, and Windows. This does not cover every macOS version, Linux distribution, or local machine configuration.
 
 ### Windows (PowerShell)
 
@@ -77,7 +77,7 @@ To run the test suite after installation, use:
 
 ### macOS and Linux (early preview)
 
-Linux Python and browser tests pass in CI; macOS Python jobs are pending. These commands are provided for an early preview and broader platform feedback. Install Python 3.10–3.13, open a terminal in the project folder, and run:
+The Linux and macOS commands below passed in the CI environment. They are included for community use and feedback; local setup can still vary by distribution and system configuration. Install Python 3.10–3.13, open a terminal in the project folder, and run:
 
 ```sh
 python3 -m venv .venv
@@ -172,11 +172,11 @@ python -m compileall -q app.py recondeck tests
 node --check web/app.js
 ```
 
-The CI workflow is configured for Windows, macOS, and Linux with Python 3.10–3.13. Ubuntu and Windows Python/JavaScript suites and browser E2E passed in PR run [#18](https://github.com/imshreevyas/recon1/actions/runs/47208966545); macOS Python jobs are still queued. CI does not establish compatibility across all system configurations, run scans, or install reconnaissance tools. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
+The latest full CI run passed the Python and JavaScript suites on Ubuntu, macOS, and Windows with Python 3.10–3.13, plus browser E2E on Ubuntu and Windows ([workflow run](https://github.com/imshreevyas/recon1/actions/runs/47597983614)). CI does not run reconnaissance scans or install optional reconnaissance tools, and cannot establish compatibility across every system configuration. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/PROJECT-STRUCTURE.md`](docs/PROJECT-STRUCTURE.md), and [`docs/TOOLS.md`](docs/TOOLS.md).
 
 ## Security reporting
 
-Do not report a vulnerability in a public issue. Maintainers must enable and verify GitHub Private vulnerability reporting before inviting private reports; this repository does not currently advertise a verified private channel. See [`SECURITY.md`](SECURITY.md) for the setup requirement.
+Do not report vulnerability details in public issues, discussions, or pull requests. GitHub Private vulnerability reporting is enabled for this repository; use the **Report a vulnerability** option on the repository's Security page. See [`SECURITY.md`](SECURITY.md) for what to include and how to protect sensitive information.
 
 ## License
 
