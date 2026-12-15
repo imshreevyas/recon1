@@ -70,7 +70,7 @@ jobs:
           test -n "$(find "$RUNNER_TEMP/recondeck-data" -type f -print -quit)"
       - name: Show container logs on failure
         if: failure()
-        run: docker logs recondeck-smoke
+        run: docker logs recondeck-smoke || true
 
   publish:
     name: Publish multi-platform image to GHCR
