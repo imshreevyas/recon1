@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-bookworm AS tools
+FROM golang:1.27-bookworm AS tools
 ARG SUBFINDER_VERSION=v2.17.0
 ARG DNSX_VERSION=v1.3.1
 ARG HTTPX_VERSION=v1.13.1
