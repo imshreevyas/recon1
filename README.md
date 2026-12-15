@@ -16,12 +16,26 @@ It is intended for security researchers and program participants who need a loca
   <img src="docs/images/recondeck-demo-hosts-dns.png" alt="Console showing fictional example hosts and DNS and TLS evidence" width="98%">
 </p>
 
+## Docker quick start (recommended for new users)
+
+Docker keeps ReconDeck's Python runtime and reconnaissance tools inside a ready-to-run image. Install Docker Desktop once, then start ReconDeck from this project folder:
+
+- **Windows:** double-click `Start-ReconDeck-Docker.bat`.
+- **macOS/Linux:** run `./start-recondeck-docker.sh` in a terminal.
+- Open [http://127.0.0.1:8888](http://127.0.0.1:8888). The first launch downloads the image; later launches reuse it.
+- Stop the app with `Stop-ReconDeck-Docker.bat` or `./stop-recondeck-docker.sh`. This stops the container and keeps your data.
+- Target folders, scan evidence, notes, and reports remain under `recondeck-data/` beside the project.
+
+The launcher uses the fixed host port **8888** and publishes it on `127.0.0.1` only. If another app already uses that port, stop that app before starting ReconDeck. Do not expose the container port to a LAN or public interface. The image includes ReconDeck's declared Python dependency, Subfinder, dnsx, ProjectDiscovery httpx, Katana, and Nmap; passive source coverage may still depend on provider availability or API keys. Docker is the only prerequisite users need to install separately.
+
+The image is published to GitHub Container Registry by the repository workflow after changes reach `main`. The first published package must be made public in GitHub's package settings before community users can pull it. Docker users need the project files (for example, the repository ZIP) for the Compose file and one-click launchers.
+
 ## Requirements
 
 - Declared Python range: 3.10–3.13 (64-bit recommended; reflected in the CI matrix). Local Windows verification used Python 3.12.14.
 - A current browser for the local interface and print-to-PDF reports.
 - The Public Suffix List parser is installed from `requirements.txt`; its list is bundled locally and is not fetched at runtime.
-- Optional scanners, Go, Docker, and OS package managers are not needed to install or run the app. They are only relevant if you choose to use or install optional scanners.
+- For the Docker quick start, install Docker Desktop or Docker Engine. Python and Go are not required on the host. For the manual setup below, install Python; optional scanner tools remain optional.
 
 ## Platform status — early community release
 
@@ -29,7 +43,7 @@ Local hands-on verification was performed on Windows. The current GitHub Actions
 
 We welcome feedback from security researchers and other users. Use the [bug report](https://github.com/imshreevyas/recon1/issues/new?template=bug_report.yml), [feature request](https://github.com/imshreevyas/recon1/issues/new?template=feature_request.yml), or [usability feedback](https://github.com/imshreevyas/recon1/issues/new?template=usability_feedback.yml) form. Bug reports request the ReconDeck version, operating system, Python version, browser when relevant, reproduction steps, expected and actual behavior, and sanitized logs or synthetic screenshots. Never submit credentials, tokens, private target data, personal paths, notes, or scan evidence in a public issue. For security vulnerabilities, use GitHub's private **Report a vulnerability** option described in [SECURITY.md](SECURITY.md); do not post vulnerability details publicly.
 
-Use the `python` command on Windows and `python3` on macOS/Linux only to create the project virtual environment. After setup, all commands use that environment's Python; the Windows Python Launcher (`py`) is not required.
+The Docker quick start above does not require host Python. For manual setup, use the `python` command on Windows and `python3` on macOS/Linux only to create the project virtual environment. After setup, all commands use that environment's Python; the Windows Python Launcher (`py`) is not required.
 
 ## Install and run
 

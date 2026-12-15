@@ -67,6 +67,38 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status, 403)
         response.read()
 
+    def test_container_bind_accepts_only_local_browser_hosts(self):
+        port = self.http.server_port
+        # Docker binds inside the container, while browser requests remain local.
+        with patch.object(server, "HOST", "0.0.0.0"):
+            request = Request(self.base + "/api/state",
+                              headers={"Host": f"127.0.0.1:{port}"})
+            with urlopen(request, timeout=3) as response:
+                self.assertEqual(response.status, 200)
+
+            payload = json.dumps({
+                "name": "Container fixture",
+                "domain": "example.invalid",
+            }).encode()
+            request = Request(
+                self.base + "/api/targets",
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{port}",
+                },
+                method="POST",
+            )
+            with urlopen(request, timeout=3) as response:
+                self.assertEqual(response.status, 200)
+
+            request = Request(self.base + "/api/state",
+                              headers={"Host": f"attacker.example:{port}"})
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(request, timeout=3)
+            self.assertEqual(rejected.exception.code, 403)
+            rejected.exception.close()
+
     def test_cross_origin_post_is_rejected_before_workspace_mutation(self):
         request = Request(self.base + "/api/targets", data=json.dumps({
             "name": "Should not be created", "domain": "example.test", "authorized": True
