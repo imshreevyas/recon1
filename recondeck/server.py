@@ -309,7 +309,7 @@ class Handler(SimpleHTTPRequestHandler):
             if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
                 return False
             hostname = (parsed.hostname or "").lower()
-            return hostname in {HOST.lower(), "localhost"} and parsed.port == self.server.server_port
+            return hostname in {"127.0.0.1", "localhost"} and parsed.port == self.server.server_port
         except ValueError:
             return False
 
@@ -350,7 +350,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _check_origin(self) -> None:
         origin = self.headers.get("Origin")
-        if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+        allowed_origins = {
+            f"http://127.0.0.1:{self.server.server_port}",
+            f"http://localhost:{self.server.server_port}",
+        }
+        if origin and origin not in allowed_origins:
             raise ValueError("Cross-origin request blocked by the local app.")
 
     def do_GET(self):
@@ -895,9 +899,12 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"ReconDeck {__import__('recondeck').__version__} at http://{HOST}:{PORT}")
+    print(f"ReconDeck {__import__('recondeck').__version__} at http://127.0.0.1:{PORT}")
     print(f"Workspace: {DATA_DIR}")
-    print("Bound to loopback only. Use only targets you are authorized to assess. Stop with Ctrl+C.")
+    if os.environ.get("RECONDECK_DOCKER") == "1":
+        print("Bound inside the Docker container. Keep the published host port loopback-only.")
+    else:
+        print("Bound to loopback only. Use only targets you are authorized to assess. Stop with Ctrl+C.")
     if os.environ.get("RECONDECK_OPEN_BROWSER", "1").lower() not in {"0", "false", "no"}:
         try:
             webbrowser.open(f"http://{HOST}:{PORT}")

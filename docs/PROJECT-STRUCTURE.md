@@ -3,14 +3,24 @@
 ```text
 ReconDeck/
 |-- app.py                      # Local server entry point
-|-- Run-ReconDeck.bat           # Windows launcher
-|-- run-recondeck.sh            # macOS/Linux launcher
-|-- requirements.txt            # Standard-library runtime; optional tools are external
+|-- Dockerfile                  # Image with pinned recon tools and Python runtime
+|-- compose.yaml                # Loopback-only Docker deployment on port 8888
+|-- .dockerignore               # Excludes workspace data and local secrets from builds
+|-- Run-ReconDeck.bat           # Windows Python launcher
+|-- run-recondeck.sh            # macOS/Linux Python launcher
+|-- Start-ReconDeck-Docker.bat  # Windows Docker quick start
+|-- Stop-ReconDeck-Docker.bat   # Stops the Docker container and keeps data
+|-- start-recondeck-docker.sh   # macOS/Linux Docker quick start
+|-- stop-recondeck-docker.sh    # Stops the Docker container and keeps data
+|-- requirements.txt            # Python runtime dependency; Docker includes optional tools
+|-- THIRD_PARTY_NOTICES.md      # Attributions and license locations for bundled tools
+|-- licenses/                   # Versioned upstream licenses copied into the image
 |-- requirements-dev.txt        # Development/test dependency declaration (stdlib only)
 |-- LICENSE                     # MIT license
 |-- CONTRIBUTING.md             # Contributor workflow and safeguards
 |-- SECURITY.md                 # Private vulnerability reporting guidance
 |-- .github/workflows/tests.yml # Cross-platform tests and static checks
+|-- .github/workflows/docker.yml # Docker image smoke test and GHCR publish
 |-- web/
 |   |-- index.html              # Terminal console, navigation, tabs, panels, forms and dialogs
 |   |-- styles.css              # CSS entry point; imports the modules below

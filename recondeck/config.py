@@ -5,7 +5,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 _data_dir = os.environ.get("RECONDECK_DATA_DIR", "").strip()
 DATA_DIR = Path(_data_dir).expanduser().resolve() if _data_dir else PROJECT_DIR / "recondeck-data"
 WEB_DIR = PROJECT_DIR / "web"
-HOST = "127.0.0.1"
+# The Docker image opts into an in-container bind; normal runs stay loopback-only.
+HOST = "0.0.0.0" if os.environ.get("RECONDECK_DOCKER") == "1" else "127.0.0.1"
 try:
     PORT = int(os.environ.get("RECONDECK_PORT", "8765"))
 except ValueError as exc:
